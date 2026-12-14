@@ -1780,11 +1780,9 @@ class EngineCoreProc(EngineCore):
 
             parallel_config.data_parallel_index = dp_rank
             if hisparse_pool_dir is not None:
-                from vllm.config.kv_transfer import HiSparseHostPoolSession
-
                 transfer = vllm_config.kv_transfer_config
                 assert transfer is not None
-                transfer._hisparse_host_pool_session = HiSparseHostPoolSession(
+                transfer.set_hisparse_host_pool_session(
                     hisparse_pool_dir, dp_rank, parallel_config.data_parallel_size
                 )
             if data_parallel and vllm_config.model_config.is_moe:

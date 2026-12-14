@@ -255,7 +255,7 @@ class KVCacheCoordinator(ABC):
                     apply_admission_cap=apply_admission_cap,
                     prefill_end=prefill_end,
                 )
-                if manager.uses_shared_host_pool:
+                if manager.uses_shared_host_allocator:
                     host_blocks += required
                 else:
                     num_blocks_to_allocate += required

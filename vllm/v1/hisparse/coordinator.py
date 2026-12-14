@@ -19,7 +19,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     HiSparseSourceManager,
     SingleTypeKVCacheManager,
 )
-from vllm.v1.hisparse.block_pool import LeasedHostBlockPool
+from vllm.v1.hisparse.block_pool import SharedHostBlockPool
 from vllm.v1.hisparse.types import (
     ACTIVE_TAIL_PAGES,
     SparseKVOffloadCommand,
@@ -124,8 +124,6 @@ class HiSparseCoordinator:
             if isinstance(manager, HiSparseHotManager):
                 hot_managers.append(manager)
                 assert not group.host_resident
-            if isinstance(manager, (HiSparseHotManager, HiSparseResidentManager)):
-                manager.coordinator = self
         self.resident_managers = tuple(resident_managers)
         self.hot_managers = tuple(hot_managers)
         self.host_manager: HiSparseSourceManager | None = None
@@ -135,19 +133,9 @@ class HiSparseCoordinator:
             if isinstance(manager, HiSparseSourceManager):
                 if self.host_manager is not None:
                     raise ValueError("Only one HiSparse host group is supported.")
-                num_host_blocks = kv_cache_config.hisparse_host_num_blocks
-                if num_host_blocks is None:
-                    raise ValueError("HiSparse host group needs host capacity.")
                 self.host_group_id = group_id
                 self.host_manager = manager
-                manager.coordinator = self
-                manager.bind_host_pool(
-                    num_host_blocks, kv_cache_config.hisparse_host_pool_session
-                )
-        self.leased_host_pool: LeasedHostBlockPool | None = None
-        if self.host_manager is not None and self.host_manager.uses_shared_host_pool:
-            assert isinstance(self.host_manager.block_pool, LeasedHostBlockPool)
-            self.leased_host_pool = self.host_manager.block_pool
+        self.shared_host_pool: SharedHostBlockPool | None = None
         self.should_replace_host_waiter: Callable[[Request, Request], bool] | None = (
             None
         )
@@ -203,6 +191,20 @@ class HiSparseCoordinator:
         # Unpinned GPU block id -> (request, page) pairs still reading it.
         self._owners: dict[int, tuple[tuple[str, int], ...]] = {}
         self._reuse_watcher = self._on_block_reused
+
+        # Validate all groups before registering this rank with the allocator.
+        if self.host_manager is not None:
+            num_host_blocks = kv_cache_config.hisparse_host_num_blocks
+            if num_host_blocks is None:
+                raise ValueError("HiSparse host group needs host capacity.")
+            self.host_manager.bind_host_pool(
+                num_host_blocks, kv_cache_config.hisparse_host_pool_session
+            )
+            if isinstance(self.host_manager.block_pool, SharedHostBlockPool):
+                self.shared_host_pool = self.host_manager.block_pool
+            self.host_manager.coordinator = self
+            for manager in (*self.resident_managers, *self.hot_managers):
+                manager.coordinator = self
 
     @property
     def gpu_pool(self) -> BlockPool:
@@ -283,15 +285,15 @@ class HiSparseCoordinator:
         waiter = self._host_waiter
         if waiter is None or (request is not None and waiter is not request):
             return
-        assert self.leased_host_pool is not None
-        self.leased_host_pool.clear_demand()
+        assert self.shared_host_pool is not None
+        self.shared_host_pool.clear_demand()
         self._host_waiter = None
         self._host_waiter_seen = False
 
     def reserve_host_blocks(
         self, request: Request, required: int
     ) -> list[int] | AllocationFailure:
-        pool = self.leased_host_pool
+        pool = self.shared_host_pool
         assert pool is not None
         waiter = self._host_waiter
         if waiter is not None and required <= pool.get_num_free_blocks():
@@ -312,25 +314,25 @@ class HiSparseCoordinator:
         return grant
 
     def rollback_grant(self, grant: list[int]) -> None:
-        assert self.leased_host_pool is not None
-        self.leased_host_pool.rollback_grant(grant)
+        assert self.shared_host_pool is not None
+        self.shared_host_pool.rollback_grant(grant)
 
     def prepare_host_block_reclamation(self, *, idle: bool) -> bool:
-        assert self.leased_host_pool is not None
+        assert self.shared_host_pool is not None
         if idle:
             self.cancel_host_demand()
-        return self.leased_host_pool.retire_free_blocks(
+        return self.shared_host_pool.retire_free_blocks(
             keep_free=self.reserved_import_pages
         )
 
     def finish_host_block_reclamation(self) -> None:
-        assert self.leased_host_pool is not None
-        self.leased_host_pool.release_retired_blocks()
+        assert self.shared_host_pool is not None
+        self.shared_host_pool.release_retired_blocks()
 
     def shutdown(self) -> None:
         # Closing the mapping must never publish an unfenced lease.
-        if self.leased_host_pool is not None:
-            self.leased_host_pool.close()
+        if self.shared_host_pool is not None:
+            self.shared_host_pool.close()
 
     def get_host_block_pool(self) -> BlockPool | None:
         manager = self.host_manager
@@ -1226,7 +1228,7 @@ def get_hisparse_coordinator(
     )
     if coordinator.host_manager is None:
         raise ValueError("No HiSparse cache group is configured.")
-    if coordinator.leased_host_pool is not None:
+    if coordinator.shared_host_pool is not None:
         kv_cache_manager.host_block_manager = coordinator
     kv_cache_manager.reclaim_blocks = coordinator.try_preallocate_hot
     return coordinator

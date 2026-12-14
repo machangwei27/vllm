@@ -1524,6 +1524,39 @@ def test_hisparse_host_exhaustion_defers_allocation(enable_caching):
 
 
 @pytest.mark.skip_global_cleanup
+def test_hisparse_invalid_group_order_does_not_register_dp_rank(tmp_path):
+    config = make_hisparse_kv_cache_config(32, 5)
+    session = HiSparseHostPoolSession(str(tmp_path), 0, 2)
+    config = replace(config, hisparse_host_pool_session=session)
+    source, indexer, resident, hot = config.kv_cache_groups
+    invalid = replace(config, kv_cache_groups=[resident, indexer, source, hot])
+    manager = KVCacheManager(
+        invalid,
+        max_model_len=128,
+        scheduler_block_size=HISPARSE_BLOCK_SIZE,
+        hash_block_size=HISPARSE_BLOCK_SIZE,
+    )
+    with pytest.raises(ValueError, match="must precede resident"):
+        get_hisparse_coordinator(manager)
+    assert all(
+        getattr(group, "coordinator", None) is None
+        for group in manager.coordinator.single_type_managers
+    )
+    assert not list(tmp_path.iterdir())
+
+    retry = make_kv_cache_manager(
+        config, max_model_len=128, hash_block_size=HISPARSE_BLOCK_SIZE
+    )
+    coordinator = get_hisparse_coordinator(retry)
+    try:
+        assert coordinator.shared_host_pool is not None
+        assert coordinator.shared_host_pool.ensure_free_blocks(4) == [1, 2, 3, 4]
+        coordinator.shared_host_pool.rollback_grant([1, 2, 3, 4])
+    finally:
+        coordinator.shutdown()
+
+
+@pytest.mark.skip_global_cleanup
 def test_hisparse_dp_cold_prefix_releases_only_after_fence(tmp_path):
     config = make_hisparse_kv_cache_config(32, 5)
     managers = [
@@ -1541,7 +1574,7 @@ def test_hisparse_dp_cold_prefix_releases_only_after_fence(tmp_path):
     ]
     producer, consumer = managers
     pool, peer_pool = (
-        get_hisparse_coordinator(manager).leased_host_pool for manager in managers
+        get_hisparse_coordinator(manager).shared_host_pool for manager in managers
     )
     assert pool is not None and peer_pool is not None
     tokens = list(range(4 * HISPARSE_BLOCK_SIZE))

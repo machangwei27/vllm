@@ -6,7 +6,6 @@ from dataclasses import dataclass, replace
 from vllm.config import VllmConfig
 from vllm.config.kv_transfer import (
     HiSparseHostPoolSession,
-    get_hisparse_host_pool_budget,
     hisparse_host_pool_gib,
 )
 from vllm.logger import init_logger
@@ -156,7 +155,9 @@ def _lay_out_hisparse_groups(
 def get_hisparse_host_pool_bytes(vllm_config: VllmConfig) -> int:
     host_pool_gib = hisparse_host_pool_gib(vllm_config.kv_transfer_config)
     if host_pool_gib is None:
-        raise ValueError("Set host_pool_gib or node_host_pool_gib on HiSparseConnector")
+        raise ValueError(
+            "Set host_pool_gib or dp_shared_host_pool_gib on HiSparseConnector"
+        )
     return int(host_pool_gib * 2**30)
 
 
@@ -352,29 +353,27 @@ def create_hisparse_layout(
         if not isinstance(spec, MLAAttentionSpec)
     ]
     transfer = getattr(vllm_config, "kv_transfer_config", None)
-    host_pool_session = None
-    page_bytes = source_group.page_size_bytes
-    budget = get_hisparse_host_pool_budget(transfer)
-    if budget is not None and budget.node_shared:
-        assert transfer is not None
-        host_pool_session = transfer._hisparse_host_pool_session
+    host_pool_session = (
+        transfer._hisparse_host_pool_session if transfer is not None else None
+    )
+    if transfer is not None and transfer.uses_dp_shared_host_pool():
         if host_pool_session is None:
             raise ValueError(
-                "node_host_pool_gib requires one local multiprocess DP launch"
+                "dp_shared_host_pool_gib requires one local multiprocess DP launch"
             )
         if gqa_source_specs:
             raise ValueError(
-                "node_host_pool_gib currently requires replicated MLA source pages"
+                "dp_shared_host_pool_gib requires replicated MLA source pages"
             )
-        from vllm.v1.core.kv_cache_planning import _get_kv_cache_bytes_per_block
+    elif host_pool_session is not None:
+        raise ValueError("Unexpected HiSparse shared host pool session")
 
-        page_bytes = _get_kv_cache_bytes_per_block([source_group], KVCacheLayout.LBNHC)
-    node_pool = host_pool_session is not None
-    shared_host_pool = node_pool or (
+    dp_shared = host_pool_session is not None
+    shared_host_pool = dp_shared or (
         not gqa_source_specs and use_shared_hisparse_host_pool(vllm_config)
     )
     host_block_stride = get_hisparse_host_block_stride(
-        page_bytes,
+        source_group.page_size_bytes,
         use_shared_host_pool=shared_host_pool,
     )
     logical_block_bytes = host_block_stride
@@ -392,7 +391,7 @@ def create_hisparse_layout(
     gpu_block_size = source_group.block_size
     min_host_blocks = cdiv(vllm_config.model_config.max_model_len, gpu_block_size) + 2
     if host_num_blocks < min_host_blocks:
-        budget_key = "node_host_pool_gib" if node_pool else "host_pool_gib"
+        budget_key = "dp_shared_host_pool_gib" if dp_shared else "host_pool_gib"
         raise ValueError(
             f"HiSparse host pool holds {host_num_blocks * gpu_block_size} tokens "
             f"but max_model_len needs {min_host_blocks * gpu_block_size}; "
@@ -402,11 +401,11 @@ def create_hisparse_layout(
     logger.info_once(
         "HiSparse host pool: %.2f GiB %s holds %d tokens; pinning %.2f GiB %s.",
         host_budget / GiB_bytes,
-        "per node" if node_pool else "per replica",
+        "across DP replicas" if dp_shared else "per replica",
         host_num_blocks * gpu_block_size,
         host_num_blocks * host_block_stride / GiB_bytes,
-        "per node"
-        if node_pool
+        "across DP replicas"
+        if dp_shared
         else (
             "per replica, shared by its TP ranks" if shared_host_pool else "per rank"
         ),
@@ -499,6 +498,14 @@ def get_hisparse_kv_cache_config(
     host_layout = KVCacheLayout.LBNHC
     validate_kv_cache_layout(host_layout, host_groups)
     host_bytes_per_block = _get_kv_cache_bytes_per_block(host_groups, host_layout)
+    if (
+        hisparse_layout.host_pool_session is not None
+        and host_bytes_per_block > hisparse_layout.host_block_stride
+    ):
+        raise ValueError(
+            f"HiSparse host tensors require {host_bytes_per_block} bytes per block "
+            f"but the shared host stride is {hisparse_layout.host_block_stride}."
+        )
     host_size = host_bytes_per_block * hisparse_layout.host_num_blocks
     kv_cache_tensors[:0] = _build_hisparse_kv_cache_tensors(
         host_groups,

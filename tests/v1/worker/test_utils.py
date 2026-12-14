@@ -493,8 +493,11 @@ def test_shared_host_pool_registers_layer_spans_in_one_backing(monkeypatch):
 
 
 def _write_dp_host_region(config, rank, barrier):
+    pool = hisparse_runtime_module.HiSparseHostPool(
+        VllmConfig(device_config=DeviceConfig(device="cpu")), config
+    )
     barrier.wait(timeout=60)
-    region = hisparse_runtime_module.open_hisparse_dp_host_region(config)
+    region = pool._open_shared_host_region()
     try:
         region.base_tensor[rank] = 17 + rank
     finally:
@@ -572,6 +575,20 @@ def test_dp_host_region_requires_backend_support_before_mmap(tmp_path, monkeypat
 
 
 @pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("orphan", ["host-kv.layout", "host-kv.mmap"])
+def test_dp_host_region_rejects_incomplete_backing(tmp_path, orphan):
+    pool = hisparse_runtime_module.HiSparseHostPool(
+        VllmConfig(device_config=DeviceConfig(device="cpu")),
+        _dp_host_cache_config(tmp_path),
+    )
+    path = tmp_path / orphan
+    path.write_text("incomplete")
+    with pytest.raises(RuntimeError, match="backing is incomplete"):
+        pool._open_shared_host_region()
+    assert path.read_text() == "incomplete"
+
+
+@pytest.mark.skip_global_cleanup
 def test_dp_host_region_survives_creating_worker_and_rejects_layout_mismatch(
     tmp_path, monkeypatch
 ):
@@ -612,7 +629,7 @@ def test_dp_host_region_survives_creating_worker_and_rejects_layout_mismatch(
         hisparse_runtime_module.release_pinned_state(host.pinned, host.shared_region)
     config.kv_cache_tensors[0].layers.reverse()
     with pytest.raises(ValueError, match="different KV layouts"):
-        hisparse_runtime_module.open_hisparse_dp_host_region(config)
+        host._open_shared_host_region()
 
 
 @pytest.mark.parametrize(

@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 
 from vllm.distributed.kv_events import KVCacheEvent
 from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.kv_cache_interface import AllocationFailure
 
 if TYPE_CHECKING:
@@ -33,34 +34,39 @@ class SharedEventQueueBlockPool(BlockPool):
         assert not events
 
 
-class LeasedHostBlockPool(SharedEventQueueBlockPool):
-    """Keep local APC entries only for IDs leased from the node allocator.
+class SharedHostBlockPool(SharedEventQueueBlockPool):
+    """Manage a replica's prefix cache over globally numbered host blocks.
 
-    len(self.blocks) covers all node IDs. For BlockPool usage and prefix reset,
-    num_gpu_blocks counts only local leases (including isolated pages) plus
-    the null block. Leased IDs need not be contiguous.
+    `len(self.blocks)` spans all IDs. For usage and prefix reset, the base
+    pool's `num_gpu_blocks` counts local blocks (including those pending
+    return) plus the null block.
     """
 
     # Amortize file locking over successive decode steps.
     _LEASE_BATCH_SIZE = 16
 
     def __init__(
-        self, *args, host_pool_session: "HiSparseHostPoolSession", **kwargs
+        self,
+        *,
+        num_host_blocks: int,
+        host_pool_session: "HiSparseHostPoolSession",
+        **kwargs,
     ) -> None:
         from vllm.v1.hisparse.shared_host_pool import SharedHostBlockAllocator
 
-        super().__init__(*args, **kwargs)
+        # Only the null block belongs to this replica at startup. Extend the
+        # list in place so the prefix cache sees every ID, without enqueuing it.
+        super().__init__(num_gpu_blocks=1, **kwargs)
+        self.blocks.extend(
+            KVCacheBlock(i, pool=self._weak_self) for i in range(1, num_host_blocks)
+        )
+        self._retired: list[int] = []
         self.allocator = SharedHostBlockAllocator(
             host_pool_session.directory,
-            host_pool_session.rank,
-            host_pool_session.world_size,
-            self.num_gpu_blocks,
+            host_pool_session.dp_rank,
+            host_pool_session.dp_size,
+            num_host_blocks,
         )
-        # The dense descriptor table spans the node. Only leased pages enter
-        # the free queue or count towards this replica's usage.
-        self.free_block_queue.popleft_n(self.get_num_free_blocks())
-        self.num_gpu_blocks = 1  # null page
-        self._retired: list[int] = []
 
     def ensure_free_blocks(self, required: int) -> list[int] | AllocationFailure:
         """Lease the missing pages and return only the IDs needed for rollback."""

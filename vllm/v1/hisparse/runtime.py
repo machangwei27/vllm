@@ -213,8 +213,7 @@ def check_hisparse_host_memory(pool_bytes: int) -> None:
         raise ValueError(
             f"HiSparse pinned host pool needs ~{pool_bytes / 2**30:.0f} GiB "
             f"but only {mem.available / 2**30:.0f} GiB of RAM is available. "
-            "Lower the HiSparseConnector host_pool_gib or leave headroom "
-            "for co-tenants."
+            "Lower the HiSparse host pool budget or leave headroom for co-tenants."
         )
 
 
@@ -286,11 +285,51 @@ class HiSparseHostPool:
                 f"{type(backend).__name__} does not support a HiSparse "
                 f"node host pool with TP={tp_size}."
             )
-        region = open_hisparse_dp_host_region(config)
+        region = self._open_shared_host_region()
         pinned = _pin_hisparse_host_region(
             region, tensor_sizes, config.hisparse_host_num_blocks
         )
         return pinned, region
+
+    def _open_shared_host_region(self) -> SharedOffloadRegion:
+        """Publish the launch's host layout only after the backing is ready."""
+        config = self.kv_cache_config
+        assert config.hisparse_host_pool_session is not None
+        assert config.hisparse_host_num_blocks is not None
+        assert config.hisparse_host_block_stride is not None
+        directory = Path(config.hisparse_host_pool_session.directory)
+        path = directory / "host-kv.mmap"
+        layout = _host_layout_signature(config)
+        size = config.hisparse_host_num_blocks * config.hisparse_host_block_stride
+        with (directory / "host-kv.layout").open("a+", encoding="utf-8") as manifest:
+            fcntl.flock(manifest, fcntl.LOCK_EX)
+            manifest.seek(0)
+            published = manifest.read()
+            if bool(published) != path.exists():
+                raise RuntimeError("HiSparse shared host pool backing is incomplete.")
+            if published and published != layout:
+                raise ValueError("HiSparse workers have different KV layouts.")
+            region = SharedOffloadRegion(
+                engine_id="",
+                mmap_path=str(path),
+                num_chunks=1,
+                rank=None,
+                kv_bytes_per_chunk=size,
+                cpu_page_size=size,
+                creator_memory_check=check_hisparse_host_memory,
+                num_segments=REGION_SEGMENTS,
+                populate=False,
+            )
+            try:
+                if not published:
+                    region.prefault(0, size)
+                    manifest.write(layout)
+                    manifest.flush()
+                region.detach_backing_files()
+            except BaseException:
+                region.cleanup()
+                raise
+        return region
 
 
 _host_pools: dict[str, HiSparseHostPool] = {}
@@ -375,46 +414,6 @@ def _host_layout_signature(config: KVCacheConfig) -> str:
         sort_keys=True,
         default=str,  # torch.dtype
     )
-
-
-def open_hisparse_dp_host_region(config: KVCacheConfig) -> SharedOffloadRegion:
-    """Open the launch-owned backing, publishing its layout after pre-fault."""
-    assert config.hisparse_host_pool_session is not None
-    assert config.hisparse_host_num_blocks is not None
-    assert config.hisparse_host_block_stride is not None
-    directory = Path(config.hisparse_host_pool_session.directory)
-    path = directory / "host-kv.mmap"
-    layout = _host_layout_signature(config)
-    size = config.hisparse_host_num_blocks * config.hisparse_host_block_stride
-    with (directory / "host-kv.layout").open("a+", encoding="utf-8") as manifest:
-        fcntl.flock(manifest, fcntl.LOCK_EX)
-        manifest.seek(0)
-        published = manifest.read()
-        if published and published != layout:
-            raise ValueError("HiSparse DP host pool workers have different KV layouts.")
-        if bool(published) != path.exists():
-            raise RuntimeError("HiSparse DP host pool backing is incomplete.")
-        region = SharedOffloadRegion(
-            engine_id="",
-            mmap_path=str(path),
-            num_chunks=1,
-            rank=None,
-            kv_bytes_per_chunk=size,
-            cpu_page_size=size,
-            creator_memory_check=check_hisparse_host_memory,
-            num_segments=REGION_SEGMENTS,
-            populate=False,
-        )
-        try:
-            if not published:
-                region.prefault(0, size)
-                manifest.write(layout)
-                manifest.flush()
-            region.detach_backing_files()
-        except BaseException:
-            region.cleanup()
-            raise
-    return region
 
 
 def _pin_hisparse_host_region(

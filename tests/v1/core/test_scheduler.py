@@ -2579,7 +2579,7 @@ def _shared_host_scheduler(tmp_path, host_blocks=5, policy="fcfs"):
     template.vllm_config.kv_transfer_config = KVTransferConfig(
         kv_connector="HiSparseConnector",
         kv_role="kv_both",
-        kv_connector_extra_config={"node_host_pool_gib": 1.0},
+        kv_connector_extra_config={"dp_shared_host_pool_gib": 1.0},
     )
     scheduler = Scheduler(
         vllm_config=template.vllm_config,
@@ -2755,8 +2755,12 @@ def test_shared_host_usage_counts_only_local_leases(tmp_path):
     from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 
     with _shared_host_scheduler(tmp_path) as (scheduler, peer):
-        pool = get_hisparse_coordinator(scheduler.kv_cache_manager).leased_host_pool
+        pool = get_hisparse_coordinator(scheduler.kv_cache_manager).shared_host_pool
         assert pool is not None
+        assert len(pool.blocks) == 5
+        assert pool.null_block is pool.blocks[0]
+        assert pool.get_num_free_blocks() == 0
+        assert pool.get_usage() == 0.0
         assert peer.try_acquire(4, 4) == [1, 2, 3, 4]
         peer.rollback_grant([1, 4])
         assert pool.ensure_free_blocks(2) == [1, 4]
@@ -2872,7 +2876,7 @@ def test_shared_host_idle_engine_replies_on_input_timeout(tmp_path, pinned):
 
     with _shared_host_scheduler(tmp_path) as (scheduler, peer):
         engine = _RecallEngine(scheduler, peer)
-        pool = get_hisparse_coordinator(scheduler.kv_cache_manager).leased_host_pool
+        pool = get_hisparse_coordinator(scheduler.kv_cache_manager).shared_host_pool
         assert pool is not None
         assert pool.ensure_free_blocks(4) == [1, 2, 3, 4]
         held = pool.get_new_blocks(4) if pinned else []
@@ -2904,7 +2908,7 @@ def test_shared_host_recall_requires_completed_device_fence(tmp_path, busy):
     with _shared_host_scheduler(tmp_path, host_blocks=4) as (scheduler, peer):
         from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 
-        pool = get_hisparse_coordinator(scheduler.kv_cache_manager).leased_host_pool
+        pool = get_hisparse_coordinator(scheduler.kv_cache_manager).shared_host_pool
         assert pool is not None
         if busy:
             (req,) = create_requests(1, num_tokens=16)

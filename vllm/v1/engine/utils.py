@@ -19,7 +19,6 @@ import zmq
 
 from vllm import envs
 from vllm.config import CacheConfig, ParallelConfig, VllmConfig
-from vllm.config.kv_transfer import get_hisparse_host_pool_budget
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.ray.ray_env import get_env_vars_to_copy
@@ -258,36 +257,8 @@ def _exited_cleanly(proc: BaseProcess) -> bool:
     return info is not None and info.si_code == os.CLD_EXITED and info.si_status == 0
 
 
-def _create_hisparse_pool_dir(
-    vllm_config: VllmConfig, local_engine_count: int, start_index: int
-) -> tempfile.TemporaryDirectory[str] | None:
-    """Create one private host pool session before spawning local engines."""
-    transfer = vllm_config.kv_transfer_config
-    budget = get_hisparse_host_pool_budget(transfer)
-    if budget is None or not budget.node_shared:
-        return None
-
-    parallel = vllm_config.parallel_config
-    if (
-        local_engine_count < 2
-        or local_engine_count != parallel.data_parallel_size
-        or start_index != 0
-        or parallel.nnodes != 1
-        or parallel.data_parallel_backend != "mp"
-    ):
-        raise ValueError(
-            "node_host_pool_gib requires one local MP launch with at least two DP ranks"
-        )
-    if (
-        parallel.pipeline_parallel_size != 1
-        or parallel.prefill_context_parallel_size != 1
-        or parallel.decode_context_parallel_size != 1
-    ):
-        raise ValueError("node_host_pool_gib requires PP=PCP=DCP=1")
-    if parallel.enable_elastic_ep:
-        raise ValueError("node_host_pool_gib does not support elastic EP")
-    if parallel.distributed_executor_backend not in ("uni", "mp"):
-        raise ValueError("node_host_pool_gib requires the uni or mp executor")
+def _create_hisparse_shared_pool_dir() -> tempfile.TemporaryDirectory[str]:
+    """Keep the shared backing files alive for the lifetime of the engines."""
     from vllm.distributed.device_communicators.shm_broadcast import SHM_PATH
 
     return tempfile.TemporaryDirectory(prefix="vllm-hisparse-", dir=SHM_PATH)
@@ -314,9 +285,6 @@ class CoreEngineProcManager:
         tensor_queue: Queue | None = None,
     ):
         self._request_shutdown_timeout = vllm_config.shutdown_timeout
-        self._hisparse_pool_dir = _create_hisparse_pool_dir(
-            vllm_config, local_engine_count, start_index
-        )
         context = get_mp_context()
         common_kwargs = {
             "vllm_config": vllm_config,
@@ -327,7 +295,16 @@ class CoreEngineProcManager:
             "tensor_queue": tensor_queue,
         }
 
-        if self._hisparse_pool_dir is not None:
+        transfer = vllm_config.kv_transfer_config
+        if transfer is not None and transfer.uses_dp_shared_host_pool():
+            if (
+                start_index != 0
+                or local_engine_count != vllm_config.parallel_config.data_parallel_size
+            ):
+                raise ValueError(
+                    "dp_shared_host_pool_gib requires all DP ranks in one local launch"
+                )
+            self._hisparse_pool_dir = _create_hisparse_shared_pool_dir()
             common_kwargs["hisparse_pool_dir"] = self._hisparse_pool_dir.name
         if client_handshake_address:
             common_kwargs["client_handshake_address"] = client_handshake_address
@@ -394,10 +371,11 @@ class CoreEngineProcManager:
                         process_kind="EngineCore",
                     ):
                         proc.start()
-        finally:
-            # Kill other procs if not all are running.
-            if self.finished_procs():
-                self.shutdown()
+        except BaseException:
+            self.shutdown()
+            raise
+        if self.finished_procs():
+            self.shutdown()
 
     def shutdown(self, timeout: float | None = None) -> None:
         """Shutdown engine core processes with configurable timeout."""

@@ -50,22 +50,28 @@ footprint. Host-pool metrics are listed in
 
 ## Sharing host capacity between local DP replicas
 
-For replicated MLA source pages, configure `node_host_pool_gib` on a standalone
-`HiSparseConnector` to allocate a single host backing at startup. The setting is
-a budget for the whole launch. Choose either this setting or `host_pool_gib`.
+For replicated MLA source pages, configure `dp_shared_host_pool_gib` on a
+standalone `HiSparseConnector`. This sets the total budget for all DP replicas
+in one launch. Choose either this setting or `host_pool_gib`.
 For example, the following configuration shares 16 GiB between two local DP
 replicas and enables each replica's local prefix cache:
 
 ```bash
 vllm serve MODEL --data-parallel-size 2 --enable-prefix-caching \
-  --kv-transfer-config '{"kv_connector":"HiSparseConnector","kv_role":"kv_both","kv_connector_extra_config":{"node_host_pool_gib":16}}'
+  --kv-transfer-config '{"kv_connector":"HiSparseConnector","kv_role":"kv_both","kv_connector_extra_config":{"dp_shared_host_pool_gib":16}}'
 ```
 
-The local launcher creates a private directory on `/dev/shm`. Provision enough
-shared memory for the backing and ownership metadata. Both DP schedulers lease
-stable block IDs from the same pool. Each replica keeps its own prefix hashes,
-device indexer and hot cache. Sending a prompt to a cold second replica still
-performs prefill.
+Before starting the engines, the launcher creates a private directory on
+`/dev/shm`. Each replica plans the same number of host blocks from the full
+budget. During KV cache initialization, the first worker to acquire the lock
+creates and prefaults the backing files, then publishes the layout. Later
+workers verify the layout and map the same files. The launcher removes the
+directory after the engines exit.
+
+Provision enough shared memory for the backing and ownership metadata. The
+schedulers acquire block IDs on demand. Each replica keeps its own prefix
+hashes, device indexer and hot cache. Sending a prompt to a cold second
+replica still performs prefill.
 
 The connector reports host cache usage per replica. For example, a replica
 using 8 of its 16 leased pages reports 50% usage, regardless of node capacity.

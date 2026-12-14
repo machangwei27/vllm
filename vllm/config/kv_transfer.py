@@ -35,49 +35,40 @@ def _hisparse_extra_config(
     return entries[0] if entries else None
 
 
-@dataclass(frozen=True, slots=True)
-class HiSparseHostPoolBudget:
-    gib: float
-    node_shared: bool
-
-
-def get_hisparse_host_pool_budget(
+def hisparse_host_pool_gib(
     kv_transfer_config: "KVTransferConfig | None",
-) -> HiSparseHostPoolBudget | None:
-    """Resolve the configured size and its scope together for launch and planning."""
+) -> float | None:
+    """Return the host KV budget in GiB for one replica or the DP group."""
     extra = _hisparse_extra_config(kv_transfer_config)
     if extra is None:
         return None
+
     key = "host_pool_gib"
-    if "node_host_pool_gib" in extra:
+    if "dp_shared_host_pool_gib" in extra:
         if key in extra:
-            raise ValueError("Set only one of host_pool_gib and node_host_pool_gib")
-        if (
-            kv_transfer_config is not None
-            and kv_transfer_config.kv_connector == "MultiConnector"
-        ):
             raise ValueError(
-                "node_host_pool_gib requires a standalone HiSparseConnector"
+                "Set only one of host_pool_gib and dp_shared_host_pool_gib"
             )
-        key = "node_host_pool_gib"
-    if extra.get(key) is None:
+        assert kv_transfer_config is not None
+        if not kv_transfer_config.uses_dp_shared_host_pool():
+            raise ValueError(
+                "dp_shared_host_pool_gib requires a standalone HiSparseConnector"
+            )
+        key = "dp_shared_host_pool_gib"
+    if key not in extra:
         raise ValueError(
-            "HiSparseConnector requires host_pool_gib or node_host_pool_gib"
+            "HiSparseConnector requires host_pool_gib or dp_shared_host_pool_gib"
         )
     value = extra[key]
     if isinstance(value, bool) or not isinstance(value, (int, float, str)):
         raise ValueError(f"HiSparseConnector {key} must be a number")
-    size = float(value)
+    try:
+        size = float(value)
+    except (ValueError, OverflowError) as exc:
+        raise ValueError(f"HiSparseConnector {key} must be a finite number") from exc
     if not math.isfinite(size) or size <= 0:
         raise ValueError(f"HiSparseConnector {key} must be finite and positive")
-    return HiSparseHostPoolBudget(size, node_shared=key == "node_host_pool_gib")
-
-
-def hisparse_host_pool_gib(
-    kv_transfer_config: "KVTransferConfig | None",
-) -> float | None:
-    budget = get_hisparse_host_pool_budget(kv_transfer_config)
-    return budget.gib if budget is not None else None
+    return size
 
 
 class KVCacheAccess(enum.IntFlag):
@@ -119,14 +110,14 @@ class HiSparseHostPoolSession:
     """Original node-local DP coordinates, before independent ranks become DP=1."""
 
     directory: str
-    rank: int
-    world_size: int
+    dp_rank: int
+    dp_size: int
 
     def __post_init__(self) -> None:
         if (
             not self.directory
-            or self.world_size < 2
-            or not 0 <= self.rank < self.world_size
+            or self.dp_size < 2
+            or not 0 <= self.dp_rank < self.dp_size
         ):
             raise ValueError("Invalid HiSparse DP host pool session")
 
@@ -236,6 +227,21 @@ class KVTransferConfig:
                 for child in self.kv_connector_extra_config.get("connectors", [])
             ]
         return any(config.get("custom_mem_pool") for config in configs)
+
+    def set_hisparse_host_pool_session(
+        self, directory: str, dp_rank: int, dp_size: int
+    ) -> None:
+        """Save the original DP coordinates before independent ranks become DP=1."""
+        self._hisparse_host_pool_session = HiSparseHostPoolSession(
+            directory, dp_rank, dp_size
+        )
+
+    def uses_dp_shared_host_pool(self) -> bool:
+        """Whether the standalone HiSparse connector shares capacity across DP."""
+        return (
+            self.kv_connector == "HiSparseConnector"
+            and "dp_shared_host_pool_gib" in self.kv_connector_extra_config
+        )
 
     def _connector_children(self) -> list[dict[str, Any]]:
         if self.kv_connector == "MultiConnector":

@@ -5,7 +5,6 @@ from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from functools import partial
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from vllm.distributed.kv_events import MEDIUM_CPU
@@ -21,7 +20,7 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_block_hashes,
     trim_null_head,
 )
-from vllm.v1.hisparse.block_pool import LeasedHostBlockPool, SharedEventQueueBlockPool
+from vllm.v1.hisparse.block_pool import SharedEventQueueBlockPool, SharedHostBlockPool
 from vllm.v1.kv_cache_interface import (
     KVCacheGroup,
     KVCacheLayerConfig,
@@ -57,7 +56,7 @@ class SingleTypeKVCacheManager(ABC):
     uses_slot_mapping: ClassVar[bool] = True
 
     # Shared host demand is accounted separately from the device block budget.
-    uses_shared_host_pool: bool = False
+    uses_shared_host_allocator: bool = False
 
     block_table_token_alignment: ClassVar[int | None] = 128
 
@@ -2855,15 +2854,8 @@ class HiSparseSourceManager(FullAttentionManager):
         host_pool_session: "HiSparseHostPoolSession | None" = None,
     ) -> None:
         """Replace the device pool this group was built with by a host one."""
-        self.uses_shared_host_pool = host_pool_session is not None
         device_pool = self.block_pool
-        pool = (
-            SharedEventQueueBlockPool
-            if host_pool_session is None
-            else partial(LeasedHostBlockPool, host_pool_session=host_pool_session)
-        )
-        self.block_pool = pool(
-            num_gpu_blocks=num_blocks,
+        pool_kwargs = dict(
             enable_caching=self.enable_caching
             and self.prefix_cacheable(self.manager_config),
             hash_block_size=device_pool.hash_block_size,
@@ -2877,7 +2869,19 @@ class HiSparseSourceManager(FullAttentionManager):
             medium=MEDIUM_CPU,
             event_owner=device_pool,
         )
-        self._null_block = self.block_pool.null_block
+        if host_pool_session is None:
+            host_pool = SharedEventQueueBlockPool(
+                num_gpu_blocks=num_blocks, **pool_kwargs
+            )
+        else:
+            host_pool = SharedHostBlockPool(
+                num_host_blocks=num_blocks,
+                host_pool_session=host_pool_session,
+                **pool_kwargs,
+            )
+        self.block_pool = host_pool
+        self._null_block = host_pool.null_block
+        self.uses_shared_host_allocator = host_pool_session is not None
 
     def take_pending_cow_copies(self) -> list[tuple[KVCacheBlock, KVCacheBlock]]:
         """Host copies never reach the worker's generic block-copy path."""
@@ -2915,7 +2919,7 @@ class HiSparseSourceManager(FullAttentionManager):
             num_tokens_main_model,
         )
         required += import_reservation
-        if self.uses_shared_host_pool:
+        if self.uses_shared_host_allocator:
             # The coordinator counts this demand separately from device blocks.
             return required
         # Host blocks come from a private pool, so they never count against
@@ -2997,12 +3001,12 @@ class HiSparseSourceManager(FullAttentionManager):
         )
 
     def prepare_to_free(self, request: Request) -> None:
-        if self.uses_shared_host_pool:
+        if self.uses_shared_host_allocator:
             assert self.coordinator is not None
             self.coordinator.cancel_host_demand(request)
 
     def new_step_starts(self) -> None:
-        if self.uses_shared_host_pool:
+        if self.uses_shared_host_allocator:
             assert self.coordinator is not None
             self.coordinator.new_step_starts()
 
