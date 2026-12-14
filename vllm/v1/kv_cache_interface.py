@@ -650,11 +650,10 @@ class KVCacheTensor:
 
 
 class AllocationFailure(Enum):
-    """Why a KV cache allocation could not be completed this step."""
+    """Shared host allocation outcomes that affect scheduling."""
 
     PENDING = auto()
     NO_HOST_BLOCKS = auto()
-    NO_DEVICE_BLOCKS = auto()
 
 
 class KVCacheGroupRole(StrEnum):

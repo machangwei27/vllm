@@ -2992,8 +2992,6 @@ class HiSparseSourceManager(FullAttentionManager):
 
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
         assert self.coordinator is not None
-        if isinstance(self.block_pool, LeasedHostBlockPool):
-            self.block_pool.clear_demand(request_id)
         self.coordinator.free(request_id)
         return super().pop_blocks_for_free(request_id)
 

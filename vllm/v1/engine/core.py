@@ -269,12 +269,9 @@ class EngineCore:
             self.step if self.batch_queue is None else self.step_with_batch_queue
         )
         if kv_cache_config.hisparse_dp_pool is not None:
-            from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
-            from vllm.v1.hisparse.shared_host_pool import HostPoolPressure
-
-            manager = cast(Any, self.scheduler).kv_cache_manager
-            self._host_pressure = HostPoolPressure(get_hisparse_coordinator(manager))
-            self._idle_input_timeout = self._host_pressure.idle_poll_interval
+            # Idle ranks must service peer recalls. The interval never decides
+            # whether to preempt a request.
+            self._idle_input_timeout = 0.1
             self.step_fn = self._step_with_host_pressure
         scheduler_config = vllm_config.scheduler_config
         self.async_scheduling = scheduler_config.async_scheduling
@@ -753,31 +750,25 @@ class EngineCore:
             if draft_token_ids is not None:
                 self.scheduler.update_draft_token_ids(draft_token_ids)
 
-    def _fence_host_blocks(self) -> None:
-        self.model_executor.collective_rpc("fence_hisparse_host_blocks")
-        cast(Any, self.scheduler).publish_kv_events()
-
-    def _service_idle_host_pool(self) -> None:
+    def _finish_host_block_reclamation(self) -> None:
         assert not self.batch_queue and self.deferred_step is None
-        self._host_pressure.needs_drain(
-            self.scheduler.has_requests, False, self._fence_host_blocks
-        )
+        self.model_executor.collective_rpc("fence_hisparse_host_blocks")
+        self.scheduler.finish_host_block_reclamation()
 
     def _step_with_host_pressure(
         self,
     ) -> tuple[dict[int, EngineCoreOutputs] | None, bool]:
-        drain = self._host_pressure.needs_drain(
-            self.scheduler.has_requests,
-            bool(self.batch_queue) or self.deferred_step is not None,
-            self._fence_host_blocks,
-        )
+        drain = self.scheduler.prepare_host_block_reclamation()
+        if drain and not self.batch_queue and self.deferred_step is None:
+            self._finish_host_block_reclamation()
+            drain = False
         if self.batch_queue is None:
             return self.step()
         # Returning model_executed=False still drives the matching MoE dummy pass.
         result = self.step_with_batch_queue(drain=drain)
         if drain and not self.batch_queue and self.deferred_step is None:
             # Finish the recall before idle callbacks can reset the prefix cache.
-            self._service_idle_host_pool()
+            self._finish_host_block_reclamation()
         return result
 
     def step_with_batch_queue(
@@ -1901,7 +1892,8 @@ class EngineCoreProc(EngineCore):
                 self._handle_client_request(*req)
             except queue.Empty:
                 if block and self._idle_input_timeout is not None:
-                    self._service_idle_host_pool()
+                    if self.scheduler.prepare_host_block_reclamation():
+                        self._finish_host_block_reclamation()
                     continue
                 break
             if not block:

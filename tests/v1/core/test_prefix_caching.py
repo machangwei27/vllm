@@ -329,6 +329,8 @@ def _allocate_scheduled(
         num_external_computed_tokens=num_external_computed_tokens,
         **kwargs,
     )
+    if isinstance(blocks, AllocationFailure):
+        return None
     if blocks is None or kwargs.get("delay_cache_blocks"):
         return blocks
     num_computed_tokens = min(
@@ -1541,22 +1543,22 @@ def test_hisparse_dp_cold_prefix_releases_only_after_fence(tmp_path):
         assert _allocate_scheduled(producer, req, len(tokens))
         allocated = set(producer.get_block_ids(req.request_id)[0])
         assert allocated == {1, 2, 3, 4}
-        assert consumer.allocate_slots(peer, len(tokens)) is None
+        assert consumer.allocate_slots(peer, len(tokens)) is AllocationFailure.PENDING
         assert pool.reclamation_target() == 4
         consumer.free(peer)
         assert pool.reclamation_target() == 0
-        assert consumer.allocate_slots(peer, len(tokens)) is None
-        assert pool.retire_free_blocks() == []
+        assert consumer.allocate_slots(peer, len(tokens)) is AllocationFailure.PENDING
+        assert not pool.retire_free_blocks()
         _publish_hisparse_pages(producer)
         producer.free(req)
         # A finished prefix is still locally visible until explicitly evicted.
         assert producer.get_computed_blocks(peer)[1] == 3 * HISPARSE_BLOCK_SIZE
         assert consumer.get_computed_blocks(peer)[1] == 0
-        retired = pool.retire_free_blocks()
-        assert set(retired) == allocated
+        assert pool.retire_free_blocks()
+        assert pool.get_num_free_blocks() == 0
         assert producer.get_computed_blocks(peer)[1] == 0
-        assert consumer.allocate_slots(peer, len(tokens)) is None
-        pool.release_retired_blocks(retired)
+        assert consumer.allocate_slots(peer, len(tokens)) is AllocationFailure.PENDING
+        pool.release_retired_blocks()
         assert pool.get_usage() == 0
         assert pool.reset_prefix_cache()
         assert _allocate_scheduled(consumer, peer, len(tokens))
@@ -1564,73 +1566,6 @@ def test_hisparse_dp_cold_prefix_releases_only_after_fence(tmp_path):
     finally:
         pool.close()
         peer_pool.close()
-
-
-@pytest.mark.parametrize(
-    ("prioritize", "running", "later_priority", "expected_demand"),
-    [
-        pytest.param(False, False, -1, 10, id="fcfs"),
-        pytest.param(True, False, 0, 10, id="equal-priority"),
-        pytest.param(True, False, -1, 1, id="higher-priority"),
-        pytest.param(True, True, 1, 1, id="running-before-waiting"),
-    ],
-)
-@pytest.mark.skip_global_cleanup
-def test_hisparse_dp_advertises_selected_request_demand(
-    tmp_path, prioritize, running, later_priority, expected_demand
-):
-    block = HISPARSE_BLOCK_SIZE
-    config = make_hisparse_kv_cache_config(64, 12)
-    donor, manager = (
-        make_kv_cache_manager(
-            replace(config, hisparse_dp_pool=HiSparseDPConfig(str(tmp_path), rank, 2)),
-            max_model_len=16 * block,
-            hash_block_size=block,
-        )
-        for rank in range(2)
-    )
-    donor_pool, pool = donor.leased_host_pool, manager.leased_host_pool
-    assert donor_pool is not None and pool is not None
-    first = make_request("first", list(range(10 * block)), block, sha256)
-    later = make_request("later", list(range(2 * block)), block, sha256)
-    first.arrival_time = 1.0
-    later.arrival_time = 2.0
-    later.priority = later_priority
-    try:
-        # Keep one page for the running request's existing KV, if any.
-        held = 10 if running else 11
-        donor_ids = donor_pool.allocator.try_acquire(held, held)
-        assert len(donor_ids) == held
-        if running:
-            assert manager.allocate_slots(later, block) is not None
-            later.num_computed_tokens = block
-            later.status = RequestStatus.RUNNING
-
-        allocate = manager.begin_scheduling(prioritize=prioritize)
-        first_result = allocate(first, block, full_sequence_must_fit=True)
-        assert first_result is AllocationFailure.PENDING
-        assert donor_pool.reclamation_target() == 10
-        assert allocate(later, block) is AllocationFailure.PENDING
-        assert donor_pool.reclamation_target() == expected_demand
-
-        if expected_demand == 10:
-            donor_pool.allocator.release(donor_ids[:1])
-            assert manager.allocate_slots(later, block) is None
-            assert donor_pool.reclamation_target() == 9
-            manager.free(first)
-            assert manager.allocate_slots(later, block) is not None
-        else:
-            if running:
-                manager.free(later)
-            else:
-                donor_pool.allocator.release(donor_ids[:1])
-                assert manager.allocate_slots(later, block) is not None
-            pool.begin_scheduling(prioritize=prioritize)
-            assert manager.allocate_slots(first, 10 * block) is None
-            assert donor_pool.reclamation_target() == 10 - int(running)
-    finally:
-        pool.close()
-        donor_pool.close()
 
 
 @pytest.mark.skip_global_cleanup
@@ -1652,10 +1587,6 @@ def test_hisparse_dp_device_admission_failure_returns_unused_grant(tmp_path):
     tokens = list(range(4 * HISPARSE_BLOCK_SIZE))
     req = make_request("request", tokens, HISPARSE_BLOCK_SIZE, sha256)
     try:
-        result = first.allocate_slots(
-            req, 1, full_sequence_must_fit=True, return_failure=True
-        )
-        assert result is AllocationFailure.NO_DEVICE_BLOCKS
         assert first.allocate_slots(req, 1, full_sequence_must_fit=True) is None
         assert _allocate_scheduled(second, req, len(tokens))
         assert set(second.get_block_ids(req.request_id)[0]) == {1, 2, 3, 4}

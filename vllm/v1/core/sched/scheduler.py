@@ -398,6 +398,12 @@ class Scheduler(SchedulerInterface):
         if self.connector is not None:
             self.connector.bind_kv_cache_manager(self.kv_cache_manager)
 
+        if kv_cache_config.hisparse_dp_pool is not None:
+            from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
+
+            self._hisparse = get_hisparse_coordinator(self.kv_cache_manager)
+            self.kv_cache_manager.host_request_precedes = self._host_request_precedes
+
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
         self._pending_encoder_input_ids: dict[str, set[int]] = {}
         # Scheduler iteration counter. Drives the PP+async decode-throttle
@@ -701,9 +707,6 @@ class Scheduler(SchedulerInterface):
         return max(num_new_tokens, 0)
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
-        allocate_slots = self.kv_cache_manager.begin_scheduling(
-            prioritize=self.policy == SchedulingPolicy.PRIORITY
-        )
         self.current_step += 1
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
@@ -900,7 +903,7 @@ class Scheduler(SchedulerInterface):
             # Schedule newly needed KV blocks for the request.
             with record_function_or_nullcontext("schedule: allocate_slots"):
                 while True:
-                    new_blocks = allocate_slots(
+                    new_blocks = self.kv_cache_manager.allocate_slots(
                         request,
                         num_new_tokens,
                         num_lookahead_tokens=self.num_lookahead_tokens,
@@ -1495,7 +1498,7 @@ class Scheduler(SchedulerInterface):
                 # Replayed tokens are already counted in the adopted hit; a
                 # chunk that ends inside the replayed range needs no new slots.
                 num_tokens_past_hit = max(num_new_tokens - num_replay_tokens, 0)
-                new_blocks = allocate_slots(
+                new_blocks = self.kv_cache_manager.allocate_slots(
                     request,
                     num_tokens_past_hit,
                     num_new_computed_tokens=num_new_local_computed_tokens,
@@ -1834,6 +1837,13 @@ class Scheduler(SchedulerInterface):
             return None
         return new_block_ids_to_zero or None
 
+    def _host_request_precedes(self, request: Request, waiter: Request) -> bool:
+        """Choose the one request that can ask other DP ranks for host pages."""
+        running = request.status == RequestStatus.RUNNING
+        if running != (waiter.status == RequestStatus.RUNNING):
+            return running
+        return self.policy == SchedulingPolicy.PRIORITY and request < waiter
+
     def _handle_waiting_allocation_failure(
         self,
         request: Request,
@@ -1841,7 +1851,7 @@ class Scheduler(SchedulerInterface):
         failure: AllocationFailure | None,
         timestamp: float,
     ) -> None:
-        if failure in (AllocationFailure.PENDING, AllocationFailure.NO_HOST_BLOCKS):
+        if failure is not None:
             # Ready for compute, so this counts towards capacity pressure.
             self.deferred_waiting.discard(request)
         if failure is AllocationFailure.NO_HOST_BLOCKS and self._can_preempt_session(
@@ -2364,7 +2374,21 @@ class Scheduler(SchedulerInterface):
         )
         return GrammarOutput(structured_output_request_ids, bitmask)
 
-    def publish_kv_events(self) -> None:
+    def prepare_host_block_reclamation(self) -> bool:
+        pool = self.kv_cache_manager.leased_host_pool
+        if pool is None:
+            return False
+        if not self.has_requests():
+            self.kv_cache_manager.cancel_host_demand()
+        return pool.retire_free_blocks(keep_free=self._hisparse.reserved_import_pages)
+
+    def finish_host_block_reclamation(self) -> None:
+        pool = self.kv_cache_manager.leased_host_pool
+        assert pool is not None
+        self._publish_kv_events()
+        pool.release_retired_blocks()
+
+    def _publish_kv_events(self) -> None:
         """Publish both step events and evictions from idle host recalls."""
         # collect KV cache events from KV cache manager
         events = self.kv_cache_manager.take_events()
@@ -2784,7 +2808,7 @@ class Scheduler(SchedulerInterface):
                     else scheduler_ec_connector_stats
                 )
 
-        self.publish_kv_events()
+        self._publish_kv_events()
 
         # Updates dropped at turn end follow the turn's final output.
         self._emit_dropped_streaming_updates(outputs)

@@ -249,6 +249,14 @@ class SchedulerInterface(ABC):
         """Returns (num_running_reqs, num_waiting_reqs)."""
         raise NotImplementedError
 
+    def prepare_host_block_reclamation(self) -> bool:
+        """Isolate free host pages and return whether a device fence is needed."""
+        return False
+
+    def finish_host_block_reclamation(self) -> None:
+        """Release isolated pages after the engine has fenced all workers."""
+        raise NotImplementedError
+
     def get_kv_cache_usage(self) -> float:
         """Returns the fraction of the KV cache currently in use (0.0-1.0)."""
         return 0.0

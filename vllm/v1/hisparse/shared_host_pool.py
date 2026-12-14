@@ -7,16 +7,12 @@ import mmap
 import os
 import struct
 import threading
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from operator import index
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 from vllm.v1.kv_cache_interface import AllocationFailure
-
-if TYPE_CHECKING:
-    from vllm.v1.hisparse.coordinator import HiSparseCoordinator
 
 _HEADER = struct.Struct("=8sQQ")
 _MAGIC = b"HiSpDP03"
@@ -287,43 +283,3 @@ class SharedHostBlockAllocator:
             self._mapping.close()
             os.close(self._fd)
             self._fd = -1
-
-
-class HostPoolPressure:
-    """Return idle host pages to waiting DP peers at a local execution fence."""
-
-    # Wake idle engines to service recalls. Allocation decisions never use time.
-    idle_poll_interval = 0.1
-
-    def __init__(self, coordinator: "HiSparseCoordinator") -> None:
-        from vllm.v1.hisparse.block_pool import LeasedHostBlockPool
-
-        self.coordinator = coordinator
-        pool = coordinator.get_host_block_pool()
-        assert isinstance(pool, LeasedHostBlockPool)
-        self.pool = pool
-        self.retired: list[int] = []
-
-    def needs_drain(
-        self,
-        has_requests: Callable[[], bool],
-        in_flight: bool,
-        device_fence: Callable[[], None],
-    ) -> bool:
-        if not self.retired:
-            if not has_requests():
-                self.pool.clear_demand()
-            self.retired = self.pool.retire_free_blocks(
-                keep_free=self.coordinator.reserved_import_pages,
-            )
-
-        if not self.retired:
-            return False
-        if in_flight:
-            return True
-
-        # On failure the IDs stay isolated and the claim remains outstanding.
-        device_fence()
-        self.pool.release_retired_blocks(self.retired)
-        self.retired = []
-        return False

@@ -70,8 +70,11 @@ performs prefill.
 The scheduler checks both the full-sequence and step requirements before
 requesting a lease for the larger host deficit. If device admission then fails,
 it returns the unused grant. A replica advertises one pending request at a
-time. The allocator protects earlier requests across replicas and lets newer
-requests use the surplus.
+time. Its scheduler gives running requests precedence over waiting requests.
+Within each group, FCFS keeps the current applicant and priority scheduling
+can replace it with a higher-priority request. A replacement needs new peer
+replies even if the block count is unchanged. The allocator protects older
+outstanding requests across replicas and lets newer requests use the surplus.
 
 Replicas with leased pages reply to the oldest pending request. A replica
 with no free pages also replies. Busy engines check for requests on each
