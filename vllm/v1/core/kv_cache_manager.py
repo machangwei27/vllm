@@ -4,13 +4,14 @@
 import itertools
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Literal, overload
+from typing import TYPE_CHECKING, Literal, overload
 
 from vllm.distributed.kv_events import BlockStored, KVCacheEvent
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_coordinator import (
     HybridKVCacheCoordinator,
+    KVCacheAdmission,
     get_kv_cache_coordinator,
 )
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
@@ -20,13 +21,15 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     MambaManager,
     get_kv_cache_kind,
 )
-from vllm.v1.hisparse.block_pool import LeasedHostBlockPool
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
 )
 from vllm.v1.metrics.stats import PrefixCacheStats
 from vllm.v1.request import Request, RequestStatus
+
+if TYPE_CHECKING:
+    from vllm.v1.hisparse.block_pool import LeasedHostBlockPool
 
 logger = init_logger(__name__)
 
@@ -392,6 +395,49 @@ class KVCacheManager:
         # Per-group lookups do not detect an uncached shared prefix (boundary 0).
         return blocks, num_local, 0, min(per_group_hits) < num_local
 
+    def begin_scheduling(self, *, prioritize: bool) -> KVCacheAdmission | None:
+        """Return reusable feedback for this pass only when host KV is shared."""
+        if self.leased_host_pool is None:
+            return None
+        self.leased_host_pool.begin_scheduling(prioritize=prioritize)
+        return KVCacheAdmission()
+
+    def _reserve_blocks(
+        self,
+        request: Request,
+        admission: KVCacheAdmission | None,
+        deficit: int,
+        available: int,
+    ) -> bool:
+        """Reserve host pages before committing any device reclamation."""
+        pool = self.leased_host_pool
+        grant = None
+        if pool is not None:
+            assert admission is not None
+            reservation = pool.reserve_for_step(
+                request,
+                admission.host_blocks,
+                running=request.status == RequestStatus.RUNNING,
+            )
+            grant = reservation.grant
+            if grant is None:
+                admission.host_status = (
+                    "waiting" if reservation.wait_for_reclaim else "exhausted"
+                )
+                return False
+        if deficit <= 0:
+            return True
+
+        assert self.reclaim_blocks is not None
+        reclaimed = False
+        try:
+            reclaimed = self.reclaim_blocks(request.request_id, deficit, available)
+            return reclaimed
+        finally:
+            if grant and not reclaimed:
+                assert pool is not None
+                pool.cancel_unused_grant(grant)
+
     def allocate_slots(
         self,
         request: Request,
@@ -406,6 +452,7 @@ class KVCacheManager:
         reserved_blocks: int = 0,
         has_scheduled_reqs: bool = True,
         skip_zeroing_group_ids: tuple[int, ...] = (),
+        admission: KVCacheAdmission | None = None,
     ) -> KVCacheBlocks | None:
         """Add slots for a request with new tokens to append.
 
@@ -440,6 +487,8 @@ class KVCacheManager:
                 this step, controls whether watermark is applied.
             skip_zeroing_group_ids: Groups whose external-token blocks will be
                 written by an async load and must not be zeroed concurrently.
+            admission: Optional feedback from begin_scheduling. Reset on each
+                attempt so an earlier probe cannot affect a different request.
 
         Blocks layout:
         ```
@@ -505,8 +554,11 @@ class KVCacheManager:
                 "computed tokens to adopt"
             )
 
-        if self.leased_host_pool is not None:
-            self.leased_host_pool.last_host_waiter = None
+        if admission is not None:
+            admission.host_blocks = 0
+            admission.host_status = "ready"
+        elif self.leased_host_pool is not None:
+            admission = KVCacheAdmission()
         if new_computed_blocks is not None:
             new_computed_block_list = new_computed_blocks.blocks
             if self.retained_hit_group_ids:
@@ -560,6 +612,7 @@ class KVCacheManager:
                 num_tokens_main_model=full_num_tokens,
                 apply_admission_cap=True,
                 prefill_end=prefill_end,
+                admission=admission,
             )
             required_blocks = num_blocks_to_allocate + watermark_blocks
             full_sequence_shortfall = (
@@ -598,6 +651,7 @@ class KVCacheManager:
             num_local_computed_tokens=num_local_computed_tokens,
             num_tokens_main_model=num_tokens_main_model,
             prefill_end=prefill_end,
+            admission=admission,
         )
 
         # Keep `reserved_blocks` free for other in-flight sequences, and an
@@ -612,28 +666,10 @@ class KVCacheManager:
             self.reclaim_blocks is None or any(new_computed_block_list)
         ):
             return None
-        grant = None
-        if self.leased_host_pool is not None:
-            grant = self.leased_host_pool.reserve_for_step(
-                request.request_id,
-                full_sequence_must_fit,
-                running=request.status == RequestStatus.RUNNING,
-                priority=request.priority,
-                arrival_time=request.arrival_time,
-            )
-            if grant is None:
-                return None
-        if deficit > 0:
-            assert self.reclaim_blocks is not None
-            if not self.reclaim_blocks(
-                request.request_id, deficit, available_blocks - watermark_blocks
-            ):
-                if grant:
-                    assert self.leased_host_pool is not None
-                    self.leased_host_pool.cancel_unused_grant(grant)
-                if self.leased_host_pool is not None:
-                    self.leased_host_pool.clear_demand(request.request_id)
-                return None
+        if (admission is not None or deficit > 0) and not self._reserve_blocks(
+            request, admission, deficit, available_blocks - watermark_blocks
+        ):
+            return None
 
         if (
             new_computed_block_list is not self.empty_kv_cache_blocks.blocks
@@ -656,9 +692,6 @@ class KVCacheManager:
             num_tokens_main_model,
             num_encoder_tokens,
         )
-
-        if self.leased_host_pool is not None:
-            self.leased_host_pool.clear_demand(request.request_id)
 
         # P/D: delay caching blocks if we have to recv from
         # remote. Update state for locally cached blocks.

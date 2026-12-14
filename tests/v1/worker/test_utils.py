@@ -722,12 +722,13 @@ def test_copy_kv_cache_blocks_inplace_cuda_unaligned_blocks():
     torch.testing.assert_close(cache, expected)
 
 
-@pytest.mark.parametrize("shared,rank", [(False, 0), (True, 0), (True, 1)])
+@pytest.mark.parametrize("world_size,rank", [(0, 0), (1, 0), (2, 0), (2, 1)])
 @pytest.mark.parametrize("has_copies", [False, True])
 def test_hisparse_host_copy_waits_for_writes_on_writer_only(
-    monkeypatch, shared, rank, has_copies
+    monkeypatch, world_size, rank, has_copies
 ):
     """Host CoW must read completed writes; shared non-writers only barrier."""
+    shared = world_size > 0
     worker = _make_hisparse_worker()
     cache = torch.zeros((2, 1, 1))
     worker.host_caches = [cache]
@@ -738,7 +739,9 @@ def test_hisparse_host_copy_waits_for_writes_on_writer_only(
     event.synchronize.side_effect = lambda: cache[0].fill_(7)
     barrier = MagicMock()
     monkeypatch.setattr(
-        hisparse_worker_module, "get_tp_group", lambda: SimpleNamespace(barrier=barrier)
+        hisparse_worker_module,
+        "get_tp_group",
+        lambda: SimpleNamespace(world_size=world_size, barrier=barrier),
     )
     copies = [KVCacheBlockCopy(0, 1)] if has_copies else []
 
@@ -747,7 +750,7 @@ def test_hisparse_host_copy_waits_for_writes_on_writer_only(
     writes = has_copies and (not shared or rank == 0)
     assert cache[1].item() == (7 if writes else 0)
     assert event.synchronize.call_count == int(writes)
-    assert barrier.call_count == int(shared and has_copies)
+    assert barrier.call_count == int(world_size > 1 and has_copies)
     assert worker._completed_host_copy_dst_ids == ([1] if has_copies else [])
 
 
@@ -1372,7 +1375,7 @@ def test_hisparse_shared_host_block_copy_has_one_writer(
     previous_event = MagicMock()
     copies = (KVCacheBlockCopy(0, 1),)
     copy_blocks = MagicMock()
-    tp_group = MagicMock()
+    tp_group = MagicMock(world_size=2)
     monkeypatch.setattr(hisparse_worker_module, "get_tp_group", lambda: tp_group)
     monkeypatch.setattr(
         hisparse_worker_module, "copy_kv_cache_blocks_inplace", copy_blocks

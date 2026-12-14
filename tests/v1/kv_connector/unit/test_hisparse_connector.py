@@ -548,6 +548,7 @@ def test_shared_host_recall_requires_completed_device_fence(tmp_path, busy):
         make_hisparse_kv_cache_config,
         make_kv_cache_manager,
     )
+    from tests.v1.core.utils import create_requests
     from vllm.v1.hisparse.shared_host_pool import (
         HostPoolPressure,
         SharedHostBlockAllocator,
@@ -564,9 +565,9 @@ def test_shared_host_recall_requires_completed_device_fence(tmp_path, busy):
     pool = pressure.pool
     peer = SharedHostBlockAllocator(tmp_path, 1, 2, 4)
     try:
-        pool.record_requirement(3, full_sequence=False)
-        grant = pool.reserve_for_step("donor", False)
-        assert grant is not None and len(grant) == 3
+        (donor,) = create_requests(num_requests=1, num_tokens=48, req_ids=["donor"])
+        reservation = pool.reserve_for_step(donor, 3, running=False)
+        assert reservation.grant == [1, 2, 3]
         assert peer.acquire(2, 2) == []
 
         def failed_fence():

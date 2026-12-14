@@ -2548,6 +2548,82 @@ def test_preempt_during_execution():
     assert requests[1].output_token_ids[0] == 42
 
 
+@pytest.mark.parametrize("streaming", [False, True], ids=["decode", "resume"])
+def test_hisparse_shared_host_pressure(tmp_path, monkeypatch, streaming):
+    """Wait for a peer first. A stalled session must be able to replay its KV."""
+    from tests.v1.core.test_prefix_caching import make_hisparse_kv_cache_config
+    from vllm.v1.hisparse.shared_host_pool import SharedHostBlockAllocator
+
+    config = dataclasses.replace(
+        make_hisparse_kv_cache_config(32, 5),
+        hisparse_dp_pool_dir=str(tmp_path),
+        hisparse_dp_rank=0,
+        hisparse_dp_size=2,
+    )
+    template = create_scheduler(num_blocks=32, max_num_batched_tokens=128)
+    scheduler = Scheduler(
+        vllm_config=template.vllm_config,
+        kv_cache_config=config,
+        structured_output_manager=template.structured_output_manager,
+        block_size=16,
+    )
+    get_hisparse_coordinator(scheduler.kv_cache_manager)
+    pool = scheduler.kv_cache_manager.leased_host_pool
+    assert pool is not None
+    peer = SharedHostBlockAllocator(tmp_path, 1, 2, 5)
+    now = 0.0
+    monkeypatch.setattr("vllm.v1.hisparse.block_pool.monotonic", lambda: now)
+    try:
+        # Split four usable pages evenly. The next token needs a fifth.
+        held = peer.acquire(2, 2)
+        (request,) = create_requests(
+            num_requests=1, num_tokens=32, req_ids=["s"], stop_token_ids=[7]
+        )
+        request.resumable = streaming
+        scheduler.add_request(request)
+        output = scheduler.schedule()
+        assert output.num_scheduled_tokens == {"s": 32}
+        scheduler.update_from_output(
+            output,
+            ModelRunnerOutput(
+                req_ids=["s"], sampled_token_ids=[[7 if streaming else 1]]
+            ),
+        )
+        if streaming:
+            (update,) = create_requests(num_requests=1, num_tokens=1, req_ids=["s"])
+            update.resumable = True
+            scheduler.add_request(update)
+            assert request in scheduler.kv_holding_waiting
+
+        assert not scheduler.schedule().num_scheduled_tokens
+        assert request.num_preemptions == 0
+        assert request.num_computed_tokens == 32
+        assert peer.reclamation_target() == 1
+
+        now += 3 * peer.poll_interval
+        if streaming:
+            assert not scheduler.schedule().num_scheduled_tokens
+            assert request.status == RequestStatus.PREEMPTED
+            assert request.num_computed_tokens == 0
+            assert request.num_tokens == 33
+            assert peer.reclamation_target() == 0
+            peer.release(held)
+        else:
+            # Even after the grace period, a peer fence can still make progress.
+            assert peer.claim_reclamation(1) == 1
+            assert not scheduler.schedule().num_scheduled_tokens
+            assert request.status == RequestStatus.RUNNING
+            peer.release(held[:1], reclaimed=True)
+
+        resumed = scheduler.schedule()
+        assert resumed.num_scheduled_tokens == {"s": 33 if streaming else 1}
+        assert request.status == RequestStatus.RUNNING
+        assert request.num_preemptions == int(streaming)
+    finally:
+        peer.close()
+        pool.close()
+
+
 def test_pending_hisparse_reclamation_defers_preemption(monkeypatch):
     """Pending reclamation must stall rather than preempt its owning request."""
     scheduler = create_scheduler(enable_prefix_caching=False)

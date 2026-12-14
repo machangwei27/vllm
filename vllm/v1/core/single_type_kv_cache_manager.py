@@ -2910,12 +2910,8 @@ class HiSparseSourceManager(FullAttentionManager):
         )
         required += import_reservation
         if isinstance(self.block_pool, LeasedHostBlockPool):
-            # Counting is also used by scheduler probes. Acquire only when
-            # KVCacheManager commits this particular admission.
-            self.block_pool.record_requirement(
-                required, full_sequence=apply_admission_cap
-            )
-            return 0
+            # The coordinator counts this demand separately from device blocks.
+            return required
         # Host blocks come from a private pool, so they never count against
         # the GPU pool. Use the same admission sentinel as Mamba instead.
         if required > self.block_pool.get_num_free_blocks():

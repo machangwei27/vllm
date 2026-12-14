@@ -132,7 +132,6 @@ class EngineCore:
     """Inner loop of vLLM's Engine."""
 
     _idle_input_timeout: float | None = None
-    _on_idle_timeout: Callable[[], None] | None = None
 
     def __init__(
         self,
@@ -270,10 +269,13 @@ class EngineCore:
             self.step if self.batch_queue is None else self.step_with_batch_queue
         )
         if kv_cache_config.hisparse_dp_pool_dir is not None:
+            from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
             from vllm.v1.hisparse.shared_host_pool import HostPoolPressure
 
-            self.step_fn, self._on_idle_timeout = HostPoolPressure.engine_hooks(self)
-            self._idle_input_timeout = HostPoolPressure.poll_interval
+            manager = cast(Any, self.scheduler).kv_cache_manager
+            self._host_pressure = HostPoolPressure(get_hisparse_coordinator(manager))
+            self._idle_input_timeout = self._host_pressure.poll_interval
+            self.step_fn = self._step_with_host_pressure
         scheduler_config = vllm_config.scheduler_config
         self.async_scheduling = scheduler_config.async_scheduling
         self.prefill_schedule_interval = scheduler_config.prefill_schedule_interval
@@ -750,6 +752,33 @@ class EngineCore:
             draft_token_ids = self.model_executor.take_draft_token_ids()
             if draft_token_ids is not None:
                 self.scheduler.update_draft_token_ids(draft_token_ids)
+
+    def _fence_host_blocks(self) -> None:
+        self.model_executor.collective_rpc("fence_hisparse_host_blocks")
+        cast(Any, self.scheduler).publish_kv_events()
+
+    def _service_idle_host_pool(self) -> None:
+        assert not self.batch_queue and self.deferred_step is None
+        self._host_pressure.needs_drain(
+            self.scheduler.has_requests, False, self._fence_host_blocks
+        )
+
+    def _step_with_host_pressure(
+        self,
+    ) -> tuple[dict[int, EngineCoreOutputs] | None, bool]:
+        drain = self._host_pressure.needs_drain(
+            self.scheduler.has_requests,
+            bool(self.batch_queue) or self.deferred_step is not None,
+            self._fence_host_blocks,
+        )
+        if self.batch_queue is None:
+            return self.step()
+        # Returning model_executed=False still drives the matching MoE dummy pass.
+        result = self.step_with_batch_queue(drain=drain)
+        if drain and not self.batch_queue and self.deferred_step is None:
+            # Finish the recall before idle callbacks can reset the prefix cache.
+            self._service_idle_host_pool()
+        return result
 
     def step_with_batch_queue(
         self, *, drain: bool = False
@@ -1857,8 +1886,8 @@ class EngineCoreProc(EngineCore):
                     )
                 self._handle_client_request(*req)
             except queue.Empty:
-                if block and self._on_idle_timeout is not None:
-                    self._on_idle_timeout()
+                if block and self._idle_input_timeout is not None:
+                    self._service_idle_host_pool()
                     continue
                 break
             if not block:

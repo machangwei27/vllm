@@ -63,14 +63,25 @@ vllm serve MODEL --data-parallel-size 2 --enable-prefix-caching \
 
 The local launcher creates a private directory on `/dev/shm`. Provision enough
 shared memory for the backing and ownership metadata. Both DP schedulers lease
-stable block IDs from the same pool. Under pressure an idle or busy replica
-can evict a local cached page and return the ID after its workers finish using
-it. Each replica keeps its own prefix hashes, device indexer and hot cache.
-Sending a prompt to a cold second replica still performs prefill.
+stable block IDs from the same pool. Each replica keeps its own prefix hashes,
+device indexer and hot cache. Sending a prompt to a cold second replica still
+performs prefill.
+
+The scheduler checks both the full-sequence and step requirements before
+requesting a lease for the larger host deficit. If device admission then fails,
+it returns the unused grant. A replica advertises one pending request at a
+time. The allocator protects earlier requests across replicas and lets newer
+requests use the surplus.
+
+Idle and busy replicas can each claim part of the oldest outstanding deficit.
+They evict the selected pages from their local prefix cache and wait for their
+workers to finish using the pages before releasing the IDs. The scheduler
+allows time for a peer to poll before falling back to local preemption. A
+resumed streaming session can replay its token history to free pinned pages.
 
 This mode requires a single local multiprocess launch, with PP, PCP and DCP
 set to one. Each replica keeps its own TP host writer. Worker failure ends
-the session; a new launch creates a fresh pool.
+the session. A new launch creates a fresh pool.
 
 ## QSA models
 

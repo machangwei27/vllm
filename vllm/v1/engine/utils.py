@@ -258,6 +258,39 @@ def _exited_cleanly(proc: BaseProcess) -> bool:
     return info is not None and info.si_code == os.CLD_EXITED and info.si_status == 0
 
 
+def _create_hisparse_pool_dir(
+    vllm_config: VllmConfig, local_engine_count: int, start_index: int
+) -> tempfile.TemporaryDirectory[str] | None:
+    """Create one private host pool session before spawning local engines."""
+    transfer = vllm_config.kv_transfer_config
+    if not hisparse_node_pool_enabled(transfer):
+        return None
+
+    parallel = vllm_config.parallel_config
+    if (
+        local_engine_count < 2
+        or local_engine_count != parallel.data_parallel_size
+        or start_index != 0
+        or parallel.nnodes != 1
+        or parallel.pipeline_parallel_size != 1
+        or parallel.prefill_context_parallel_size != 1
+        or parallel.decode_context_parallel_size != 1
+        or parallel.enable_elastic_ep
+        or parallel.data_parallel_backend != "mp"
+        or parallel.distributed_executor_backend not in ("uni", "mp")
+    ):
+        raise ValueError(
+            "node_host_pool_gib requires one local MP launch with at least "
+            "two DP ranks and PP=PCP=DCP=1"
+        )
+    from vllm.distributed.device_communicators.shm_broadcast import SHM_PATH
+
+    directory = tempfile.TemporaryDirectory(prefix="vllm-hisparse-", dir=SHM_PATH)
+    assert transfer is not None
+    transfer._hisparse_dp_session = (directory.name, local_engine_count)
+    return directory
+
+
 class CoreEngineProcManager:
     """Utility class to handle creation, readiness, and shutdown
     of background processes used by the AsyncLLM and LLMEngine.
@@ -279,35 +312,9 @@ class CoreEngineProcManager:
         tensor_queue: Queue | None = None,
     ):
         self._request_shutdown_timeout = vllm_config.shutdown_timeout
-        transfer = vllm_config.kv_transfer_config
-        if hisparse_node_pool_enabled(transfer):
-            parallel = vllm_config.parallel_config
-            if (
-                local_engine_count < 2
-                or local_engine_count != parallel.data_parallel_size
-                or start_index != 0
-                or parallel.nnodes != 1
-                or parallel.pipeline_parallel_size != 1
-                or parallel.prefill_context_parallel_size != 1
-                or parallel.decode_context_parallel_size != 1
-                or parallel.enable_elastic_ep
-                or parallel.data_parallel_backend != "mp"
-                or parallel.distributed_executor_backend not in ("uni", "mp")
-            ):
-                raise ValueError(
-                    "node_host_pool_gib requires one local MP launch with at least "
-                    "two DP ranks and PP=PCP=DCP=1"
-                )
-            from vllm.distributed.device_communicators.shm_broadcast import SHM_PATH
-
-            self._hisparse_pool_dir = tempfile.TemporaryDirectory(
-                prefix="vllm-hisparse-", dir=SHM_PATH
-            )
-            assert transfer is not None
-            transfer._hisparse_dp_session = (
-                self._hisparse_pool_dir.name,
-                local_engine_count,
-            )
+        self._hisparse_pool_dir = _create_hisparse_pool_dir(
+            vllm_config, local_engine_count, start_index
+        )
         context = get_mp_context()
         common_kwargs = {
             "vllm_config": vllm_config,

@@ -1613,10 +1613,16 @@ def test_hisparse_dp_advertises_selected_request_demand(
             later.num_computed_tokens = block
             later.status = RequestStatus.RUNNING
 
-        pool.begin_scheduling(prioritize=prioritize)
-        assert manager.allocate_slots(first, 10 * block) is None
+        admission = manager.begin_scheduling(prioritize=prioritize)
+        assert admission is not None
+        first_blocks = manager.allocate_slots(
+            first, block, full_sequence_must_fit=True, admission=admission
+        )
+        assert first_blocks is None
+        assert admission.host_blocks == 10
         assert donor_pool.reclamation_target() == 10
-        assert manager.allocate_slots(later, block) is None
+        assert manager.allocate_slots(later, block, admission=admission) is None
+        assert admission.host_blocks == 1
         assert donor_pool.reclamation_target() == expected_demand
 
         if expected_demand == 10:
@@ -1624,7 +1630,8 @@ def test_hisparse_dp_advertises_selected_request_demand(
             assert manager.allocate_slots(later, block) is None
             assert donor_pool.reclamation_target() == 9
             manager.free(first)
-            assert manager.allocate_slots(later, block) is not None
+            assert manager.allocate_slots(later, block, admission=admission) is not None
+            assert admission.host_status == "ready"
         else:
             if running:
                 manager.free(later)

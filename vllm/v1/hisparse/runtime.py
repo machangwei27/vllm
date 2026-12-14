@@ -248,42 +248,8 @@ class HiSparseHostPool:
         if self.backing is not None:
             assert self.backing.numel() == size, "HiSparse host pool size changed."
             return self.backing
-        config = self.kv_cache_config
-        if config.hisparse_shared_host_pool:
-            tensor_sizes = [
-                size
-                for _, size in sorted(
-                    (tensor.offset + i * tensor.layer_stride, tensor.layer_stride)
-                    for tensor in config.kv_cache_tensors
-                    if tensor.host_resident
-                    for i in range(len(tensor.layers))
-                )
-            ]
-            assert config.hisparse_host_num_blocks is not None
-            assert config.hisparse_host_block_stride is not None
-            if config.hisparse_dp_pool_dir is None:
-                self.pinned, self.shared_region = allocate_hisparse_host_pools(
-                    self.vllm_config,
-                    tensor_sizes,
-                    config.hisparse_host_num_blocks,
-                    config.hisparse_host_block_stride,
-                )
-            else:
-                backend = get_hisparse_backend()
-                tp_size = self.vllm_config.parallel_config.tensor_parallel_size
-                if not backend.supports_node_host_pool(tp_size):
-                    raise ValueError(
-                        f"{type(backend).__name__} does not support a HiSparse "
-                        f"node host pool with TP={tp_size}."
-                    )
-                region = open_hisparse_dp_host_region(config)
-                self.pinned = _pin_hisparse_host_region(
-                    region,
-                    tensor_sizes,
-                    config.hisparse_host_num_blocks,
-                    node_shared=True,
-                )
-                self.shared_region = region
+        if self.kv_cache_config.hisparse_shared_host_pool:
+            self.pinned, self.shared_region = self._allocate_shared()
             self.registered = self.shared_region.base_tensor
             self.backing = self.registered[:size]
         else:
@@ -291,6 +257,40 @@ class HiSparseHostPool:
             self.backing, self.registered = allocate_pinned_host_pool(size)
             self.pinned = [self.registered]
         return self.backing
+
+    def _allocate_shared(self) -> tuple[list[torch.Tensor], SharedOffloadRegion]:
+        config = self.kv_cache_config
+        tensor_sizes = [
+            size
+            for _, size in sorted(
+                (tensor.offset + i * tensor.layer_stride, tensor.layer_stride)
+                for tensor in config.kv_cache_tensors
+                if tensor.host_resident
+                for i in range(len(tensor.layers))
+            )
+        ]
+        assert config.hisparse_host_num_blocks is not None
+        assert config.hisparse_host_block_stride is not None
+        if config.hisparse_dp_pool_dir is None:
+            return allocate_hisparse_host_pools(
+                self.vllm_config,
+                tensor_sizes,
+                config.hisparse_host_num_blocks,
+                config.hisparse_host_block_stride,
+            )
+
+        backend = get_hisparse_backend()
+        tp_size = self.vllm_config.parallel_config.tensor_parallel_size
+        if not backend.supports_node_host_pool(tp_size):
+            raise ValueError(
+                f"{type(backend).__name__} does not support a HiSparse "
+                f"node host pool with TP={tp_size}."
+            )
+        region = open_hisparse_dp_host_region(config)
+        pinned = _pin_hisparse_host_region(
+            region, tensor_sizes, config.hisparse_host_num_blocks, node_shared=True
+        )
+        return pinned, region
 
 
 _host_pools: dict[str, HiSparseHostPool] = {}
@@ -358,6 +358,25 @@ def allocate_hisparse_host_pools(
     return _pin_hisparse_host_region(region, tensor_sizes, num_blocks), region
 
 
+def _host_layout_signature(config: KVCacheConfig) -> str:
+    """Compare layout fields across workers independently of dataclass repr."""
+    (group_id,) = config.host_group_ids
+    group = config.kv_cache_groups[group_id]
+    return json.dumps(
+        {
+            "blocks": config.hisparse_host_num_blocks,
+            "stride": config.hisparse_host_block_stride,
+            "tensors": [asdict(t) for t in config.kv_cache_tensors if t.host_resident],
+            "specs": {
+                name: (type(spec).__qualname__, asdict(spec))
+                for name, spec in group.kv_cache_specs.items()
+            },
+        },
+        sort_keys=True,
+        default=str,  # torch.dtype
+    )
+
+
 def open_hisparse_dp_host_region(config: KVCacheConfig) -> SharedOffloadRegion:
     """Open the launch-owned backing, publishing its layout after pre-fault."""
     assert config.hisparse_dp_pool_dir is not None
@@ -365,17 +384,7 @@ def open_hisparse_dp_host_region(config: KVCacheConfig) -> SharedOffloadRegion:
     assert config.hisparse_host_block_stride is not None
     directory = Path(config.hisparse_dp_pool_dir)
     path = directory / "host-kv.mmap"
-    (group_id,) = config.host_group_ids
-    group = config.kv_cache_groups[group_id]
-    layout = json.dumps(
-        {
-            "blocks": config.hisparse_host_num_blocks,
-            "stride": config.hisparse_host_block_stride,
-            "tensors": [asdict(t) for t in config.kv_cache_tensors if t.host_resident],
-            "specs": {name: repr(spec) for name, spec in group.kv_cache_specs.items()},
-        },
-        sort_keys=True,
-    )
+    layout = _host_layout_signature(config)
     size = config.hisparse_host_num_blocks * config.hisparse_host_block_stride
     with (directory / "host-kv.layout").open("a+", encoding="utf-8") as manifest:
         fcntl.flock(manifest, fcntl.LOCK_EX)

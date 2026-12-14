@@ -94,19 +94,53 @@ def test_pressure_persists_until_grant_or_withdrawal(tmp_path):
     try:
         occupied = owner.acquire(4, 4)
         assert waiting.acquire(2, 5) == []
-        # The third rank can meet its exact requirement but cannot take extras
-        # while the original request is outstanding.
         owner.release(occupied[:1])
-        assert len(third.acquire(1, 5)) == 1
+        # A newer request must leave the older waiter's grant intact.
+        assert third.acquire(1, 5) == []
+        assert waiting.acquire(2, 5) == [occupied[0], 5]
         assert owner.reclamation_target() == 1
-        assert third.reclamation_target() == 1
-        waiting.clear_demand()
-        assert owner.reclamation_target() == third.reclamation_target() == 0
+        assert waiting.reclamation_target() == 1
+        third.clear_demand()
+        assert owner.reclamation_target() == waiting.reclamation_target() == 0
         assert waiting.acquire(6, 8) == []  # exceeds usable capacity
         assert owner.reclamation_target() == 0
     finally:
         for pool in ranks:
             pool.close()
+
+
+def test_later_waiter_can_only_borrow_surplus(tmp_path):
+    ranks = [SharedHostBlockAllocator(tmp_path, rank, 3, 7) for rank in range(3)]
+    donor, first, later = ranks
+    try:
+        ids = donor.acquire(6, 6)
+        assert first.acquire(3, 6) == []
+        donor.release(ids[:5])
+        assert later.acquire(1, 6) == ids[3:5]
+        assert first.acquire(3, 6) == ids[:3]
+    finally:
+        for pool in ranks:
+            pool.close()
+
+
+def test_reclaim_claims_cover_the_shortfall_once(tmp_path):
+    ranks = [SharedHostBlockAllocator(tmp_path, rank, 3, 9) for rank in range(3)]
+    first, second, waiting = ranks
+    try:
+        ids = first.acquire(4, 4)
+        other = second.acquire(4, 4)
+        assert waiting.acquire(3, 3) == []
+        assert first.claim_reclamation(2) == 2
+        assert second.claim_reclamation(4) == 1
+        assert first.reclamation_target() == 0
+        first.release(ids[:2], reclaimed=True)
+        assert first.acquire(1, 1) == []
+        second.release(other[:1], reclaimed=True)
+        assert set(waiting.acquire(3, 3)) == {*ids[:2], other[0]}
+        assert first.reclamation_target() == 0
+    finally:
+        for rank in ranks:
+            rank.close()
 
 
 def test_release_validates_all_ids_and_close_preserves_ownership(tmp_path):

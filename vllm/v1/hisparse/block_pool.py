@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections.abc import Sequence
+from time import monotonic
 from typing import TYPE_CHECKING, NamedTuple
 
 from vllm.distributed.kv_events import KVCacheEvent
@@ -9,6 +10,7 @@ from vllm.v1.core.block_pool import BlockPool
 
 if TYPE_CHECKING:
     from vllm.v1.hisparse.shared_host_pool import SharedHostBlockAllocator
+    from vllm.v1.request import Request
 
 
 class SharedEventQueueBlockPool(BlockPool):
@@ -33,102 +35,78 @@ class SharedEventQueueBlockPool(BlockPool):
         assert not events
 
 
-class _HostWait(NamedTuple):
-    order: tuple[bool, int, float]
-    required: int
+class HostReservation(NamedTuple):
+    """Only newly leased IDs need to be rolled back on device failure."""
+
+    grant: list[int] | None
+    wait_for_reclaim: bool = False
 
 
 class LeasedHostBlockPool(SharedEventQueueBlockPool):
-    """Local APC with stable, node-wide IDs and exclusive leases on Host pages."""
+    """Keep local APC entries only for IDs leased from the node allocator."""
+
+    # Amortize file locking over successive decode steps.
+    _LEASE_BATCH_SIZE = 16
 
     def __init__(self, *args, allocator: "SharedHostBlockAllocator", **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.allocator = allocator
-        # Keep the dense ID -> descriptor map, including the reserved null page.
-        # Only pages granted by the node allocator may enter our free queue.
+        # The dense descriptor table spans the node. Only leased pages enter
+        # the free queue or count towards this replica's usage.
         self.free_block_queue.popleft_n(self.get_num_free_blocks())
-        self.num_gpu_blocks = 1  # local leased capacity, including null
+        self.num_gpu_blocks = 1  # null page
         self._retired: set[int] = set()
-        self._full_requirement = 0
-        self._step_requirement = 0
-        self._waiters: dict[str, _HostWait] = {}
-        self._seen_waiters: set[str] = set()
+        self._waiter: Request | None = None
+        self._waiter_running = False
+        self._seen_waiter = False
         self._prioritize = False
-        self.host_wait_owner: str | None = None
-        self.last_host_waiter: str | None = None
+        self._wait_since = 0.0
 
     def begin_scheduling(self, *, prioritize: bool) -> None:
+        # Withdraw demand if another admission gate skipped a whole pass.
+        if self._waiter is not None and not self._seen_waiter:
+            self.clear_demand()
         self._prioritize = prioritize
-        # A waiter skipped for a full pass (e.g. by a device or connector gate)
-        # must not hold up requests that can actually use a grant.
-        if self._waiters:
-            expired = self._waiters.keys() - self._seen_waiters
-            for request_id in expired:
-                del self._waiters[request_id]
-            if self.host_wait_owner in expired:
-                self._publish_next_waiter()
-            self._seen_waiters.clear()
+        self._seen_waiter = False
 
-    def _publish_next_waiter(self) -> None:
-        owner = min(self._waiters, key=lambda r: self._waiters[r].order, default=None)
-        self.host_wait_owner = owner
-        if owner is None:
-            self.allocator.clear_demand()
-        else:
-            missing = max(0, self._waiters[owner].required - self.get_num_free_blocks())
-            self.allocator.publish_demand(missing)
-
-    def record_requirement(self, required: int, *, full_sequence: bool) -> None:
-        if full_sequence:
-            self._full_requirement = required
-        else:
-            self._step_requirement = required
+    def _can_replace_waiter(self, request: "Request", running: bool) -> bool:
+        if self._waiter is None or self._waiter is request:
+            return True
+        if running != self._waiter_running:
+            return running
+        return self._prioritize and request < self._waiter
 
     def reserve_for_step(
-        self,
-        request_id: str,
-        full_sequence_must_fit: bool,
-        *,
-        running: bool,
-        priority: int,
-        arrival_time: float,
-    ) -> list[int] | None:
-        """Return newly granted IDs, or None without changing any local bindings."""
-        required = self._step_requirement
-        if full_sequence_must_fit:
-            required = max(required, self._full_requirement)
+        self, request: "Request", required: int, *, running: bool
+    ) -> HostReservation:
+        """Lease a deficit once, after both admission probes have completed."""
         missing = required - self.get_num_free_blocks()
         if missing <= 0:
-            return []
-        if required > len(self.blocks) - 1:
-            self.clear_demand(request_id)
-            return None
-        order = (
-            not running,
-            priority if self._prioritize else 0,
-            arrival_time if self._prioritize else 0.0,
-        )
-        owner = self.host_wait_owner
-        if owner is not None:
-            self._waiters[request_id] = _HostWait(order, required)
-            self._seen_waiters.add(request_id)
-            if owner != request_id and self._waiters[owner].order <= order:
-                self.last_host_waiter = request_id
-                return None
-            self.host_wait_owner = request_id
+            self.clear_demand(request.request_id)
+            return HostReservation([])
+        if required >= len(self.blocks):
+            self.clear_demand(request.request_id)
+            return HostReservation(None)
+        if not self._can_replace_waiter(request, running):
+            return HostReservation(None, wait_for_reclaim=True)
 
-        # Only the selected request may overwrite or clear this DP's demand.
-        grant = self.allocator.acquire(missing, max(missing, 16))
-        if not grant:
-            if owner is None:
-                self._waiters[request_id] = _HostWait(order, required)
-                self._seen_waiters.add(request_id)
-                self.host_wait_owner = request_id
-            self.last_host_waiter = request_id
-            return None
-        self.free_block_queue.prepend_n([self.blocks[i] for i in grant])
-        self.num_gpu_blocks += len(grant)
-        return grant
+        grant = self.allocator.acquire(missing, max(missing, self._LEASE_BATCH_SIZE))
+        if grant:
+            self._waiter = None
+            self.free_block_queue.prepend_n([self.blocks[i] for i in grant])
+            self.num_gpu_blocks += len(grant)
+            return HostReservation(grant)
+
+        now = monotonic()
+        if self._waiter is not request:
+            self._wait_since = now
+        self._waiter = request
+        self._waiter_running = running
+        self._seen_waiter = True
+        # Allow a peer to poll, then fall back to local preemption when
+        # every page is pinned. An outstanding fence can still make progress.
+        waiting = now - self._wait_since < 2 * self.allocator.poll_interval
+        return HostReservation(None, waiting or self.allocator.recall_in_progress())
 
     def cancel_unused_grant(self, grant: list[int]) -> None:
         """Roll back fresh pages when the device admission gate refuses the step."""
@@ -141,10 +119,13 @@ class LeasedHostBlockPool(SharedEventQueueBlockPool):
         return self.allocator.reclamation_target()
 
     def retire_free_blocks(self, count: int, *, keep_free: int = 0) -> list[int]:
-        """Remove reclaimable local bindings before fencing outstanding readers."""
+        """Claim a deficit and detach local APC entries before the worker fence."""
         if count < 0 or keep_free < 0:
             raise ValueError("Host page counts must be non-negative")
-        count = min(count, max(0, self.get_num_free_blocks() - keep_free))
+        available = max(0, self.get_num_free_blocks() - keep_free)
+        count = self.allocator.claim_reclamation(min(count, available))
+        if not count:
+            return []
         blocks = self.free_block_queue.popleft_n(count)
         if self._reuse_watchers:
             self._notify_reuse(blocks)
@@ -160,24 +141,17 @@ class LeasedHostBlockPool(SharedEventQueueBlockPool):
         """Return retired IDs only after this replica's device work has drained."""
         if not self._retired.issuperset(block_ids):
             raise ValueError("Host page must be retired before its lease is released")
-        self.allocator.release(block_ids)
+        self.allocator.release(block_ids, reclaimed=True)
         self._retired.difference_update(block_ids)
         self.num_gpu_blocks -= len(block_ids)
 
     def clear_demand(self, request_id: str | None = None) -> None:
-        if request_id is None:
-            self._waiters.clear()
-            self._seen_waiters.clear()
-        else:
-            self._waiters.pop(request_id, None)
-            self._seen_waiters.discard(request_id)
-        if self.host_wait_owner is not None and (
-            request_id is None or request_id == self.host_wait_owner
-        ):
-            self._publish_next_waiter()
+        if self._waiter is None:
+            return
+        if request_id is None or self._waiter.request_id == request_id:
+            self.allocator.clear_demand()
+            self._waiter = None
 
     def close(self) -> None:
         self.allocator.close()
-        self._waiters.clear()
-        self._seen_waiters.clear()
-        self.host_wait_owner = None
+        self._waiter = None
