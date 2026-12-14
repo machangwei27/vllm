@@ -4,6 +4,7 @@
 import itertools
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Literal, overload
 
 from vllm.distributed.kv_events import BlockStored, KVCacheEvent
@@ -11,7 +12,6 @@ from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_coordinator import (
     HybridKVCacheCoordinator,
-    KVCacheAdmission,
     get_kv_cache_coordinator,
 )
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
@@ -22,6 +22,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     get_kv_cache_kind,
 )
 from vllm.v1.kv_cache_interface import (
+    AllocationFailure,
     AttentionSpec,
     KVCacheConfig,
 )
@@ -395,44 +396,43 @@ class KVCacheManager:
         # Per-group lookups do not detect an uncached shared prefix (boundary 0).
         return blocks, num_local, 0, min(per_group_hits) < num_local
 
-    def begin_scheduling(self, *, prioritize: bool) -> KVCacheAdmission | None:
-        """Return reusable feedback for this pass only when host KV is shared."""
+    def begin_scheduling(
+        self, *, prioritize: bool
+    ) -> Callable[..., KVCacheBlocks | AllocationFailure | None]:
+        """Select the allocation interface for this pass.
+
+        Only schedulers sharing host capacity need to distinguish a pending
+        recall from a shortage. Keep other callers on the original path.
+        """
         if self.leased_host_pool is None:
-            return None
+            return self.allocate_slots
         self.leased_host_pool.begin_scheduling(prioritize=prioritize)
-        return KVCacheAdmission()
+        return partial(self.allocate_slots, return_failure=True)
 
     def _reserve_blocks(
         self,
         request: Request,
-        admission: KVCacheAdmission | None,
+        host_blocks: int,
         deficit: int,
         available: int,
-    ) -> bool:
-        """Reserve host pages before committing any device reclamation."""
+    ) -> AllocationFailure | None:
+        """Lease host pages before committing any device reclamation."""
         pool = self.leased_host_pool
         grant = None
         if pool is not None:
-            assert admission is not None
-            reservation = pool.reserve_for_step(
-                request,
-                admission.host_blocks,
-                running=request.status == RequestStatus.RUNNING,
+            grant = pool.reserve_for_step(
+                request, host_blocks, running=request.status == RequestStatus.RUNNING
             )
-            grant = reservation.grant
-            if grant is None:
-                admission.host_status = (
-                    "waiting" if reservation.wait_for_reclaim else "exhausted"
-                )
-                return False
+            if isinstance(grant, AllocationFailure):
+                return grant
         if deficit <= 0:
-            return True
+            return None
 
         assert self.reclaim_blocks is not None
         reclaimed = False
         try:
             reclaimed = self.reclaim_blocks(request.request_id, deficit, available)
-            return reclaimed
+            return None if reclaimed else AllocationFailure.NO_DEVICE_BLOCKS
         finally:
             if grant and not reclaimed:
                 assert pool is not None
@@ -452,8 +452,9 @@ class KVCacheManager:
         reserved_blocks: int = 0,
         has_scheduled_reqs: bool = True,
         skip_zeroing_group_ids: tuple[int, ...] = (),
-        admission: KVCacheAdmission | None = None,
-    ) -> KVCacheBlocks | None:
+        *,
+        return_failure: bool = False,
+    ) -> KVCacheBlocks | AllocationFailure | None:
         """Add slots for a request with new tokens to append.
 
         Args:
@@ -487,8 +488,7 @@ class KVCacheManager:
                 this step, controls whether watermark is applied.
             skip_zeroing_group_ids: Groups whose external-token blocks will be
                 written by an async load and must not be zeroed concurrently.
-            admission: Optional feedback from begin_scheduling. Reset on each
-                attempt so an earlier probe cannot affect a different request.
+            return_failure: Return a reason instead of None on allocation failure.
 
         Blocks layout:
         ```
@@ -530,7 +530,7 @@ class KVCacheManager:
 
         The allocation has three stages:
         - Free unnecessary blocks in `comp` and check
-           if we have sufficient free blocks (return None if not).
+           if we have sufficient free blocks.
         - Handle prefix tokens (`comp + new_comp + ext_comp`):
             - Free unnecessary blocks (e.g. outside sliding window)
             - Allocate new blocks for `ext_comp` tokens inside
@@ -538,7 +538,8 @@ class KVCacheManager:
         - Allocate new blocks for tokens to be computed (`new + lookahead`)
 
         Returns:
-            A list of new allocated blocks.
+            Newly allocated blocks on success. On failure, return None unless
+            the caller requested an explicit AllocationFailure.
 
         """
         # A step may need no slots of its own while still adopting computed
@@ -554,11 +555,6 @@ class KVCacheManager:
                 "computed tokens to adopt"
             )
 
-        if admission is not None:
-            admission.host_blocks = 0
-            admission.host_status = "ready"
-        elif self.leased_host_pool is not None:
-            admission = KVCacheAdmission()
         if new_computed_blocks is not None:
             new_computed_block_list = new_computed_blocks.blocks
             if self.retained_hit_group_ids:
@@ -598,11 +594,12 @@ class KVCacheManager:
         prefill_end = max(request.num_prompt_tokens, request.num_tokens - 1)
 
         full_sequence_shortfall = 0
+        full_host_blocks = 0
         if full_sequence_must_fit:
             # First check whether the full request sequence fits.
             full_num_tokens = min(request.num_tokens, self.max_model_len)
 
-            num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
+            full_gpu, full_host_blocks = self.coordinator.get_block_requirements(
                 request_id=request.request_id,
                 num_tokens=full_num_tokens,
                 new_computed_blocks=new_computed_block_list,
@@ -612,14 +609,13 @@ class KVCacheManager:
                 num_tokens_main_model=full_num_tokens,
                 apply_admission_cap=True,
                 prefill_end=prefill_end,
-                admission=admission,
             )
-            required_blocks = num_blocks_to_allocate + watermark_blocks
+            required_blocks = full_gpu + watermark_blocks
             full_sequence_shortfall = (
                 required_blocks - self.block_pool.get_num_free_blocks()
             )
             if full_sequence_shortfall > 0 and self.reclaim_blocks is None:
-                return None
+                return AllocationFailure.NO_DEVICE_BLOCKS if return_failure else None
 
         num_tokens_main_model = total_computed_tokens + num_new_tokens
         num_tokens_need_slot = min(
@@ -641,7 +637,7 @@ class KVCacheManager:
             num_prompt_tokens=request.num_prompt_tokens,
         )
 
-        num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
+        gpu_blocks, host_blocks = self.coordinator.get_block_requirements(
             request_id=request.request_id,
             num_tokens=num_tokens_need_slot,
             new_computed_blocks=new_computed_block_list,
@@ -651,13 +647,12 @@ class KVCacheManager:
             num_local_computed_tokens=num_local_computed_tokens,
             num_tokens_main_model=num_tokens_main_model,
             prefill_end=prefill_end,
-            admission=admission,
         )
 
         # Keep `reserved_blocks` free for other in-flight sequences, and an
         # additional watermark of headroom for waiting/preempted admissions.
         available_blocks = self.block_pool.get_num_free_blocks() - reserved_blocks
-        required_blocks = num_blocks_to_allocate + watermark_blocks
+        required_blocks = gpu_blocks + watermark_blocks
         deficit = required_blocks - available_blocks
         if full_sequence_shortfall > 0:
             deficit = max(deficit, full_sequence_shortfall)
@@ -665,11 +660,16 @@ class KVCacheManager:
         if deficit > 0 and (
             self.reclaim_blocks is None or any(new_computed_block_list)
         ):
-            return None
-        if (admission is not None or deficit > 0) and not self._reserve_blocks(
-            request, admission, deficit, available_blocks - watermark_blocks
-        ):
-            return None
+            return AllocationFailure.NO_DEVICE_BLOCKS if return_failure else None
+        if self.leased_host_pool is not None or deficit > 0:
+            failure = self._reserve_blocks(
+                request,
+                max(full_host_blocks, host_blocks),
+                deficit,
+                available_blocks - watermark_blocks,
+            )
+            if failure is not None:
+                return failure if return_failure else None
 
         if (
             new_computed_block_list is not self.empty_kv_cache_blocks.blocks

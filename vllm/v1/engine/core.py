@@ -268,13 +268,13 @@ class EngineCore:
         self.step_fn = (
             self.step if self.batch_queue is None else self.step_with_batch_queue
         )
-        if kv_cache_config.hisparse_dp_pool_dir is not None:
+        if kv_cache_config.hisparse_dp_pool is not None:
             from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
             from vllm.v1.hisparse.shared_host_pool import HostPoolPressure
 
             manager = cast(Any, self.scheduler).kv_cache_manager
             self._host_pressure = HostPoolPressure(get_hisparse_coordinator(manager))
-            self._idle_input_timeout = self._host_pressure.poll_interval
+            self._idle_input_timeout = self._host_pressure.idle_poll_interval
             self.step_fn = self._step_with_host_pressure
         scheduler_config = vllm_config.scheduler_config
         self.async_scheduling = scheduler_config.async_scheduling
@@ -1676,7 +1676,13 @@ class EngineCoreProc(EngineCore):
         return init_message.addresses
 
     @staticmethod
-    def run_engine_core(*args, dp_rank: int = 0, local_dp_rank: int = 0, **kwargs):
+    def run_engine_core(
+        *args,
+        dp_rank: int = 0,
+        local_dp_rank: int = 0,
+        hisparse_pool_dir: str | None = None,
+        **kwargs,
+    ):
         """Launch EngineCore busy loop in background process."""
         vllm_config: VllmConfig = kwargs["vllm_config"]
         if logging_config := getattr(vllm_config, "logging_config", None):
@@ -1760,6 +1766,14 @@ class EngineCoreProc(EngineCore):
             signal.signal(signal.SIGINT, signal_handler)
 
             parallel_config.data_parallel_index = dp_rank
+            if hisparse_pool_dir is not None:
+                from vllm.config.kv_transfer import HiSparseDPConfig
+
+                transfer = vllm_config.kv_transfer_config
+                assert transfer is not None
+                transfer._hisparse_dp_session = HiSparseDPConfig(
+                    hisparse_pool_dir, dp_rank, parallel_config.data_parallel_size
+                )
             if data_parallel and vllm_config.model_config.is_moe:
                 # Set data parallel rank for this engine process.
                 parallel_config.data_parallel_rank = dp_rank

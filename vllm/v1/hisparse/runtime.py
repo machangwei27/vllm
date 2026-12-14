@@ -271,7 +271,7 @@ class HiSparseHostPool:
         ]
         assert config.hisparse_host_num_blocks is not None
         assert config.hisparse_host_block_stride is not None
-        if config.hisparse_dp_pool_dir is None:
+        if config.hisparse_dp_pool is None:
             return allocate_hisparse_host_pools(
                 self.vllm_config,
                 tensor_sizes,
@@ -379,10 +379,10 @@ def _host_layout_signature(config: KVCacheConfig) -> str:
 
 def open_hisparse_dp_host_region(config: KVCacheConfig) -> SharedOffloadRegion:
     """Open the launch-owned backing, publishing its layout after pre-fault."""
-    assert config.hisparse_dp_pool_dir is not None
+    assert config.hisparse_dp_pool is not None
     assert config.hisparse_host_num_blocks is not None
     assert config.hisparse_host_block_stride is not None
-    directory = Path(config.hisparse_dp_pool_dir)
+    directory = Path(config.hisparse_dp_pool.directory)
     path = directory / "host-kv.mmap"
     layout = _host_layout_signature(config)
     size = config.hisparse_host_num_blocks * config.hisparse_host_block_stride

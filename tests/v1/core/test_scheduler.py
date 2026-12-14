@@ -21,6 +21,7 @@ from vllm.config import (
     SpeculativeConfig,
     VllmConfig,
 )
+from vllm.config.kv_transfer import HiSparseDPConfig
 from vllm.config.watermarking import WatermarkConfig
 from vllm.distributed.aux_output_connector.connector import (
     AuxOutputSchedulerConnector,
@@ -2548,19 +2549,30 @@ def test_preempt_during_execution():
     assert requests[1].output_token_ids[0] == 42
 
 
-@pytest.mark.parametrize("streaming", [False, True], ids=["decode", "resume"])
-def test_hisparse_shared_host_pressure(tmp_path, monkeypatch, streaming):
-    """Wait for a peer first. A stalled session must be able to replay its KV."""
+@pytest.mark.parametrize(
+    ("streaming", "reclaimable"),
+    [(False, True), (False, False), (True, False)],
+    ids=["decode-after-fence", "preempt-decode", "preempt-resumed-session"],
+)
+def test_hisparse_shared_host_pressure(tmp_path, streaming, reclaimable):
+    """Only a confirmed shortage may preempt a request holding KV."""
     from tests.v1.core.test_prefix_caching import make_hisparse_kv_cache_config
     from vllm.v1.hisparse.shared_host_pool import SharedHostBlockAllocator
 
     config = dataclasses.replace(
         make_hisparse_kv_cache_config(32, 5),
-        hisparse_dp_pool_dir=str(tmp_path),
-        hisparse_dp_rank=0,
-        hisparse_dp_size=2,
+        hisparse_dp_pool=HiSparseDPConfig(str(tmp_path), 0, 2),
     )
-    template = create_scheduler(num_blocks=32, max_num_batched_tokens=128)
+    (tmp_path / "config.json").write_text(
+        '{"architectures": ["OPTForCausalLM"], "model_type": "opt"}'
+    )
+    template = create_scheduler(
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        num_blocks=32,
+        max_model_len=64,
+        max_num_batched_tokens=128,
+    )
     scheduler = Scheduler(
         vllm_config=template.vllm_config,
         kv_cache_config=config,
@@ -2571,11 +2583,9 @@ def test_hisparse_shared_host_pressure(tmp_path, monkeypatch, streaming):
     pool = scheduler.kv_cache_manager.leased_host_pool
     assert pool is not None
     peer = SharedHostBlockAllocator(tmp_path, 1, 2, 5)
-    now = 0.0
-    monkeypatch.setattr("vllm.v1.hisparse.block_pool.monotonic", lambda: now)
     try:
         # Split four usable pages evenly. The next token needs a fifth.
-        held = peer.acquire(2, 2)
+        held = peer.try_acquire(2, 2)
         (request,) = create_requests(
             num_requests=1, num_tokens=32, req_ids=["s"], stop_token_ids=[7]
         )
@@ -2600,8 +2610,8 @@ def test_hisparse_shared_host_pressure(tmp_path, monkeypatch, streaming):
         assert request.num_computed_tokens == 32
         assert peer.reclamation_target() == 1
 
-        now += 3 * peer.poll_interval
-        if streaming:
+        if not reclaimable:
+            assert peer.claim_reclamation(0) == 0
             assert not scheduler.schedule().num_scheduled_tokens
             assert request.status == RequestStatus.PREEMPTED
             assert request.num_computed_tokens == 0
@@ -2609,16 +2619,16 @@ def test_hisparse_shared_host_pressure(tmp_path, monkeypatch, streaming):
             assert peer.reclamation_target() == 0
             peer.release(held)
         else:
-            # Even after the grace period, a peer fence can still make progress.
+            # Acknowledged pages stay unavailable until their fence completes.
             assert peer.claim_reclamation(1) == 1
             assert not scheduler.schedule().num_scheduled_tokens
             assert request.status == RequestStatus.RUNNING
             peer.release(held[:1], reclaimed=True)
 
         resumed = scheduler.schedule()
-        assert resumed.num_scheduled_tokens == {"s": 33 if streaming else 1}
+        assert resumed.num_scheduled_tokens == {"s": 1 if reclaimable else 33}
         assert request.status == RequestStatus.RUNNING
-        assert request.num_preemptions == int(streaming)
+        assert request.num_preemptions == int(not reclaimable)
     finally:
         peer.close()
         pool.close()

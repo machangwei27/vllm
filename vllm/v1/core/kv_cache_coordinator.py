@@ -2,8 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
-from dataclasses import dataclass
-from typing import Literal
 
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.block_pool import BlockPool
@@ -83,14 +81,6 @@ def replay_boundaries(
     return resend, num_prompt_tokens
 
 
-@dataclass(slots=True)
-class KVCacheAdmission:
-    """Host demand and outcome for one allocation attempt."""
-
-    host_blocks: int = 0
-    host_status: Literal["ready", "waiting", "exhausted"] = "ready"
-
-
 class KVCacheCoordinator(ABC):
     """Coordinate the KV cache of different KV cache groups."""
 
@@ -112,7 +102,7 @@ class KVCacheCoordinator(ABC):
     ):
         self.kv_cache_config = kv_cache_config
         self._leased_group_id: int | None = None
-        if kv_cache_config.hisparse_dp_pool_dir is not None:
+        if kv_cache_config.hisparse_dp_pool is not None:
             (self._leased_group_id,) = kv_cache_config.host_group_ids
         # The scheduling granularity (LCM of all group block sizes), must be a multiple
         # of the hash_block_size and the block size of each group.
@@ -170,9 +160,34 @@ class KVCacheCoordinator(ABC):
         num_tokens_main_model: int,
         apply_admission_cap: bool = False,
         prefill_end: int = 0,
-        admission: KVCacheAdmission | None = None,
     ) -> int:
-        """Get the number of device blocks needed to be allocated for the request.
+        """Return only the device demand for reservation and scheduling probes."""
+        device_blocks, _ = self.get_block_requirements(
+            request_id,
+            num_tokens,
+            new_computed_blocks,
+            num_encoder_tokens,
+            total_computed_tokens,
+            num_local_computed_tokens,
+            num_tokens_main_model,
+            apply_admission_cap=apply_admission_cap,
+            prefill_end=prefill_end,
+        )
+        return device_blocks
+
+    def get_block_requirements(
+        self,
+        request_id: str,
+        num_tokens: int,
+        new_computed_blocks: tuple[Sequence[KVCacheBlock], ...],
+        num_encoder_tokens: int,
+        total_computed_tokens: int,
+        num_local_computed_tokens: int,
+        num_tokens_main_model: int,
+        apply_admission_cap: bool = False,
+        prefill_end: int = 0,
+    ) -> tuple[int, int]:
+        """Calculate demand without reserving any leases.
 
         Args:
             request_id: The request ID.
@@ -197,14 +212,13 @@ class KVCacheCoordinator(ABC):
                 retention Mamba reserves a prefill checkpoint only on the chunk
                 reaching it; under dense retention every chunk publishes a
                 state, so it is ignored (0).
-            admission: Accumulates the larger of the full and step host
-                requirements. Device-only probes omit it.
 
         Returns:
-            The number of blocks to allocate.
+            Device blocks and shared host blocks needed for this allocation.
 
         """
         num_blocks_to_allocate = 0
+        host_blocks = 0
         if self.retention_interval != 0:
             prefill_end = 0
         for i, manager in enumerate(self.single_type_managers):
@@ -238,11 +252,11 @@ class KVCacheCoordinator(ABC):
                     apply_admission_cap=apply_admission_cap,
                     prefill_end=prefill_end,
                 )
-                if i != self._leased_group_id:
+                if i == self._leased_group_id:
+                    host_blocks = required
+                else:
                     num_blocks_to_allocate += required
-                elif admission is not None:
-                    admission.host_blocks = max(admission.host_blocks, required)
-        return num_blocks_to_allocate
+        return num_blocks_to_allocate, host_blocks
 
     def allocate_new_computed_blocks(
         self,

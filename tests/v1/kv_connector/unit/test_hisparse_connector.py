@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from vllm.config.compilation import CUDAGraphMode
+from vllm.config.kv_transfer import HiSparseDPConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.example_connector import (
     ExampleConnector,
@@ -553,12 +554,11 @@ def test_shared_host_recall_requires_completed_device_fence(tmp_path, busy):
         HostPoolPressure,
         SharedHostBlockAllocator,
     )
+    from vllm.v1.kv_cache_interface import AllocationFailure
 
     config = replace(
         make_hisparse_kv_cache_config(8, 4),
-        hisparse_dp_pool_dir=str(tmp_path),
-        hisparse_dp_rank=0,
-        hisparse_dp_size=2,
+        hisparse_dp_pool=HiSparseDPConfig(str(tmp_path), 0, 2),
     )
     manager = make_kv_cache_manager(config, max_model_len=64, hash_block_size=16)
     pressure = HostPoolPressure(get_hisparse_coordinator(manager))
@@ -567,14 +567,14 @@ def test_shared_host_recall_requires_completed_device_fence(tmp_path, busy):
     try:
         (donor,) = create_requests(num_requests=1, num_tokens=48, req_ids=["donor"])
         reservation = pool.reserve_for_step(donor, 3, running=False)
-        assert reservation.grant == [1, 2, 3]
-        assert peer.acquire(2, 2) == []
+        assert reservation == [1, 2, 3]
+        assert peer.try_acquire(2, 2) is AllocationFailure.PENDING
 
         def failed_fence():
             # The retired pages have left the donor's APC and cannot yet be
             # allocated by the peer while operations may still reference them.
             assert pool.get_num_free_blocks() == 1
-            assert peer.acquire(2, 2) == []
+            assert peer.try_acquire(2, 2) is AllocationFailure.PENDING
             raise RuntimeError("device fence failed")
 
         if busy:
@@ -582,9 +582,9 @@ def test_shared_host_recall_requires_completed_device_fence(tmp_path, busy):
         with pytest.raises(RuntimeError, match="device fence failed"):
             pressure.needs_drain(lambda: busy, False, failed_fence)
 
-        assert peer.acquire(2, 2) == []
+        assert peer.try_acquire(2, 2) is AllocationFailure.PENDING
         assert not pressure.needs_drain(lambda: busy, False, lambda: None)
-        assert len(peer.acquire(2, 2)) == 2
+        assert len(peer.try_acquire(2, 2)) == 2
     finally:
         peer.close()
         pool.close()

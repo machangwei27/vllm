@@ -285,10 +285,7 @@ def _create_hisparse_pool_dir(
         )
     from vllm.distributed.device_communicators.shm_broadcast import SHM_PATH
 
-    directory = tempfile.TemporaryDirectory(prefix="vllm-hisparse-", dir=SHM_PATH)
-    assert transfer is not None
-    transfer._hisparse_dp_session = (directory.name, local_engine_count)
-    return directory
+    return tempfile.TemporaryDirectory(prefix="vllm-hisparse-", dir=SHM_PATH)
 
 
 class CoreEngineProcManager:
@@ -325,6 +322,8 @@ class CoreEngineProcManager:
             "tensor_queue": tensor_queue,
         }
 
+        if self._hisparse_pool_dir is not None:
+            common_kwargs["hisparse_pool_dir"] = self._hisparse_pool_dir.name
         if client_handshake_address:
             common_kwargs["client_handshake_address"] = client_handshake_address
 

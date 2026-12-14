@@ -835,6 +835,7 @@ def test_hisparse_rejects_full_cudagraph_mode(monkeypatch):
         ({"node_host_pool_gib": 3.5}, (True, 3.5)),
         ({"node_host_pool_gib": 1, "host_pool_gib": 1}, None),
         ({"node_host_pool_gib": 0}, None),
+        ({"node_host_pool_gib": True}, None),
         ({"node_host_pool_gib": float("inf")}, None),
     ],
 )
@@ -857,6 +858,14 @@ def test_hisparse_node_pool_budget(extra, expected):
             hisparse_node_pool_enabled(transfer),
             hisparse_host_pool_gib(transfer),
         ) == expected
+
+
+@pytest.mark.parametrize("rank, world_size", [(-1, 2), (2, 2), (0, 1)])
+def test_hisparse_dp_pool_invalid_rank(tmp_path, rank, world_size):
+    from vllm.config.kv_transfer import HiSparseDPConfig
+
+    with pytest.raises(ValueError, match="DP host pool"):
+        HiSparseDPConfig(str(tmp_path), rank, world_size)
 
 
 def test_hisparse_rejects_disabled_hybrid_kv_cache_manager(monkeypatch):

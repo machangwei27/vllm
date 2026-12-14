@@ -6,7 +6,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from enum import IntEnum, StrEnum
+from enum import Enum, IntEnum, StrEnum, auto
 from fractions import Fraction
 from functools import cached_property
 from math import prod
@@ -22,6 +22,7 @@ from vllm.v1.kv_cache_layout import _DIM_B, _DIM_L, KVCacheLayout
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.config.kv_transfer import HiSparseDPConfig
     from vllm.v1.attention.backend import MultipleOf
     from vllm.v1.core.single_type_kv_cache_manager import SingleTypeKVCacheManager
 
@@ -648,6 +649,14 @@ class KVCacheTensor:
     host_resident: bool = False
 
 
+class AllocationFailure(Enum):
+    """Why a KV cache allocation could not be completed this step."""
+
+    PENDING = auto()
+    NO_HOST_BLOCKS = auto()
+    NO_DEVICE_BLOCKS = auto()
+
+
 class KVCacheGroupRole(StrEnum):
     DEFAULT = "default"
     HISPARSE_INDEXER = "hisparse_indexer"
@@ -867,11 +876,8 @@ class KVCacheConfig:
     hisparse_shared_host_pool: bool = False
     """Whether local TP ranks share one physical HiSparse host pool."""
 
-    hisparse_dp_pool_dir: str | None = None
-    """Launcher-owned directory shared by the engine's local DP processes."""
-
-    hisparse_dp_size: int = 1
-    hisparse_dp_rank: int = 0
+    hisparse_dp_pool: HiSparseDPConfig | None = None
+    """Shared host storage and allocator coordinates for this DP replica."""
 
     kv_tp_replicas: int = 1
     """Consecutive TP ranks holding identical KV for every layer (1: none)."""

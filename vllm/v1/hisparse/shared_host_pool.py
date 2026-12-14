@@ -7,18 +7,19 @@ import mmap
 import os
 import struct
 import threading
-import time
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from operator import index
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from vllm.v1.kv_cache_interface import AllocationFailure
+
 if TYPE_CHECKING:
     from vllm.v1.hisparse.coordinator import HiSparseCoordinator
 
 _HEADER = struct.Struct("=8sQQ")
-_MAGIC = b"HiSpDP02"
+_MAGIC = b"HiSpDP03"
 _WORD_SIZE = struct.calcsize("=Q")
 
 
@@ -28,8 +29,6 @@ class SharedHostBlockAllocator:
     Only explicit release returns IDs. A scheduler must drain its device work
     before returning a lease. The launcher owns the lifetime of the directory.
     """
-
-    poll_interval = 0.1
 
     def __init__(
         self,
@@ -58,8 +57,15 @@ class SharedHostBlockAllocator:
     def _attach(self, world_size: int) -> None:
         """Initialize or validate the launch geometry under the file lock."""
         header = _HEADER.pack(_MAGIC, world_size, self.num_blocks)
-        # Three global counters, five per-rank arrays, owners and a free stack.
-        size = len(header) + _WORD_SIZE * (3 + 5 * world_size + 2 * self.num_blocks)
+        # Compute the offsets once. All arrays are views of this mapping.
+        active = 3  # issued IDs, returned IDs and last ticket
+        held = active + world_size
+        demands = held + world_size
+        tickets = demands + world_size
+        claims = tickets + world_size
+        acknowledgements = claims + world_size
+        owners = acknowledgements + world_size
+        size = len(header) + _WORD_SIZE * (owners + 2 * self.num_blocks)
         actual_size = os.fstat(self._fd).st_size
         if actual_size == 0:
             os.ftruncate(self._fd, size)
@@ -69,26 +75,21 @@ class SharedHostBlockAllocator:
 
         self._mapping = mmap.mmap(self._fd, size)
         words = memoryview(self._mapping)[len(header) :].cast("Q")
-        active = 3
-        held = active + world_size
         if words[active + self.rank] or words[held + self.rank]:
             words.release()
             self._mapping.close()
             raise RuntimeError(f"DP rank {self.rank} is attached or still owns blocks")
 
-        demands = held + world_size
-        tickets = demands + world_size
-        claims = tickets + world_size
-        owners = claims + world_size
-        # Fresh IDs issued, free-stack length and last issued wait ticket.
         self._counters = words[:active]
         self._attached = words[active:held]
         self._held = words[held:demands]
         self._demand = words[demands:tickets]
         self._tickets = words[tickets:claims]
-        self._claims = words[claims:owners]
+        self._claims = words[claims:acknowledgements]
+        self._ack = words[acknowledgements:owners]
         self._owner = words[owners : owners + self.num_blocks]
         self._returned = words[owners + self.num_blocks :]
+        self._ack[self.rank] = 0
         self._attached[self.rank] = 1
 
     @contextmanager
@@ -113,22 +114,35 @@ class SharedHostBlockAllocator:
         return self.num_blocks - 1 - self._counters[0] + self._counters[1]
 
     def _set_demand(self, required: int) -> None:
-        if required and not self._tickets[self.rank]:
+        if required == self._demand[self.rank]:
+            return
+        # A ticket identifies one deficit as well as its place in the queue.
+        # An acknowledgement for a cancelled or resized deficit cannot match.
+        if required:
             self._counters[2] += 1
             self._tickets[self.rank] = self._counters[2]
-        elif not required:
+        else:
             self._tickets[self.rank] = 0
         self._demand[self.rank] = required
 
-    def acquire(self, required: int, preferred: int) -> list[int]:
-        """Reserve earlier waiters' deficits before granting a later request."""
+    def _oldest_waiter(self) -> int | None:
+        waiting = (rank for rank, ticket in enumerate(self._tickets) if ticket)
+        return min(waiting, key=self._tickets.__getitem__, default=None)
+
+    def try_acquire(
+        self, required: int, preferred: int
+    ) -> list[int] | AllocationFailure:
+        """Grant a complete lease, wait for a recall, or report a shortage."""
         required, preferred = index(required), index(preferred)
         if required < 0 or preferred < required:
             raise ValueError("Expected 0 <= required <= preferred")
         with self._locked():
             if not required or required >= self.num_blocks:
                 self._set_demand(0)
-                return []
+                return [] if not required else AllocationFailure.NO_HOST_BLOCKS
+
+            if self._demand[self.rank] not in (0, required):
+                self._set_demand(0)
             free = self._free_count()
             ticket = self._tickets[self.rank] or self._counters[2] + 1
             reserved = sum(
@@ -137,11 +151,31 @@ class SharedHostBlockAllocator:
                 if 0 < other < ticket
             )
             if free - reserved < required:
-                self._set_demand(required)
-                return []
+                return self._request_reclamation(required, free)
+
             self._set_demand(0)
             count = max(required, min(preferred, free - sum(self._demand)))
             return self._take_blocks(count)
+
+    def _request_reclamation(self, required: int, free: int) -> AllocationFailure:
+        self._set_demand(required)
+        if self._oldest_waiter() != self.rank:
+            return AllocationFailure.PENDING
+        # Claimed pages are still owned by their donors until the fence.
+        if free + sum(self._claims) >= required:
+            return AllocationFailure.PENDING
+
+        ticket = self._tickets[self.rank]
+        for rank, held in enumerate(self._held):
+            if rank == self.rank or not self._attached[rank]:
+                continue
+            if held > self._claims[rank] and self._ack[rank] != ticket:
+                return AllocationFailure.PENDING
+
+        # No donor can cover the remaining deficit. Yield our position so
+        # a smaller request in another replica can make progress.
+        self._set_demand(0)
+        return AllocationFailure.NO_HOST_BLOCKS
 
     def _take_blocks(self, count: int) -> list[int]:
         returned = self._counters[1]
@@ -173,6 +207,9 @@ class SharedHostBlockAllocator:
                 if len(ids) != self._claims[self.rank]:
                     raise ValueError("Reclaimed blocks must match the claim")
                 self._claims[self.rank] = 0
+            elif self._claims[self.rank]:
+                # During a drain the rank must return the isolated batch first.
+                raise ValueError("Claimed pages require a completed device fence")
             end = self._counters[1]
             for i in ids:
                 self._owner[i] = 0
@@ -181,35 +218,39 @@ class SharedHostBlockAllocator:
             self._counters[1] = end
             self._held[self.rank] -= len(ids)
 
-    def _shortfall(self) -> int:
-        # Only the oldest waiter needs to make progress. Its own free pages
-        # were already deducted from its demand and must stay local.
-        waiting = (rank for rank, ticket in enumerate(self._tickets) if ticket)
-        owner = min(waiting, key=self._tickets.__getitem__, default=None)
+    def _shortfall(self, owner: int | None) -> int:
+        # The requester's local free pages were already deducted.
         if owner is None or owner == self.rank:
             return 0
         missing = self._demand[owner] - self._free_count() - sum(self._claims)
         return min(self._held[self.rank], max(0, missing))
 
+    def has_pending_demand(self) -> bool:
+        # A hint only. Recheck under flock when claiming work, and retry
+        # on the next engine step if a demand was posted concurrently.
+        with self._open_handle():
+            return any(self._tickets)
+
     def reclamation_target(self) -> int:
         """Return a snapshot for diagnostics without reserving any work."""
         with self._locked():
-            return self._shortfall()
+            return self._shortfall(self._oldest_waiter())
 
     def claim_reclamation(self, available: int) -> int:
-        """Claim a share of the deficit before draining asynchronous readers."""
-        if available <= 0:
-            return 0
+        """Reply to the current ticket, even when all local pages are pinned."""
+        if available < 0:
+            raise ValueError("Available page count must be non-negative")
         with self._locked():
             if self._claims[self.rank]:
                 raise RuntimeError("A previous host recall is still in flight")
-            count = min(self._shortfall(), available)
+            owner = self._oldest_waiter()
+            if owner is None or owner == self.rank:
+                return 0
+
+            count = min(self._shortfall(owner), available)
+            self._ack[self.rank] = self._tickets[owner]
             self._claims[self.rank] = count
             return count
-
-    def recall_in_progress(self) -> bool:
-        with self._locked():
-            return any(self._claims)
 
     def clear_demand(self) -> None:
         with self._open_handle():
@@ -236,6 +277,7 @@ class SharedHostBlockAllocator:
                 self._demand,
                 self._tickets,
                 self._claims,
+                self._ack,
                 self._attached,
                 self._held,
                 self._owner,
@@ -250,7 +292,8 @@ class SharedHostBlockAllocator:
 class HostPoolPressure:
     """Return idle host pages to waiting DP peers at a local execution fence."""
 
-    poll_interval = SharedHostBlockAllocator.poll_interval
+    # Wake idle engines to service recalls. Allocation decisions never use time.
+    idle_poll_interval = 0.1
 
     def __init__(self, coordinator: "HiSparseCoordinator") -> None:
         from vllm.v1.hisparse.block_pool import LeasedHostBlockPool
@@ -260,7 +303,6 @@ class HostPoolPressure:
         assert isinstance(pool, LeasedHostBlockPool)
         self.pool = pool
         self.retired: list[int] = []
-        self.next_poll = 0.0
 
     def needs_drain(
         self,
@@ -269,14 +311,9 @@ class HostPoolPressure:
         device_fence: Callable[[], None],
     ) -> bool:
         if not self.retired:
-            now = time.monotonic()
-            if now < self.next_poll:
-                return False
-            self.next_poll = now + self.poll_interval
             if not has_requests():
                 self.pool.clear_demand()
             self.retired = self.pool.retire_free_blocks(
-                self.pool.get_num_free_blocks(),
                 keep_free=self.coordinator.reserved_import_pages,
             )
 

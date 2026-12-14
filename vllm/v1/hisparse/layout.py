@@ -4,7 +4,11 @@
 from dataclasses import dataclass, replace
 
 from vllm.config import VllmConfig
-from vllm.config.kv_transfer import hisparse_host_pool_gib, hisparse_node_pool_enabled
+from vllm.config.kv_transfer import (
+    HiSparseDPConfig,
+    hisparse_host_pool_gib,
+    hisparse_node_pool_enabled,
+)
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.utils.mem_constants import GiB_bytes
@@ -52,6 +56,7 @@ class HiSparseLayout:
     host_num_blocks: int
     host_block_stride: int
     shared_host_pool: bool
+    dp_pool: HiSparseDPConfig | None
 
 
 def _is_sparse_spec(spec: KVCacheSpec) -> bool:
@@ -347,10 +352,12 @@ def create_hisparse_layout(
         if not isinstance(spec, MLAAttentionSpec)
     ]
     transfer = getattr(vllm_config, "kv_transfer_config", None)
-    node_pool = hisparse_node_pool_enabled(transfer)
+    dp_pool = None
     page_bytes = source_group.page_size_bytes
-    if node_pool:
-        if transfer is None or transfer._hisparse_dp_session is None:
+    if hisparse_node_pool_enabled(transfer):
+        assert transfer is not None
+        dp_pool = transfer._hisparse_dp_session
+        if dp_pool is None:
             raise ValueError(
                 "node_host_pool_gib requires one local multiprocess DP launch"
             )
@@ -361,6 +368,7 @@ def create_hisparse_layout(
         from vllm.v1.core.kv_cache_planning import _get_kv_cache_bytes_per_block
 
         page_bytes = _get_kv_cache_bytes_per_block([source_group], KVCacheLayout.LBNHC)
+    node_pool = dp_pool is not None
     shared_host_pool = node_pool or (
         not gqa_source_specs and use_shared_hisparse_host_pool(vllm_config)
     )
@@ -409,6 +417,7 @@ def create_hisparse_layout(
         host_num_blocks=host_num_blocks,
         host_block_stride=host_block_stride,
         shared_host_pool=shared_host_pool,
+        dp_pool=dp_pool,
     )
 
 
@@ -506,8 +515,6 @@ def get_hisparse_kv_cache_config(
         size / 2**30,
         num_blocks,
     )
-    transfer = getattr(vllm_config, "kv_transfer_config", None)
-    session = getattr(transfer, "_hisparse_dp_session", None)
     return KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=kv_cache_tensors,
@@ -515,11 +522,7 @@ def get_hisparse_kv_cache_config(
         hisparse_host_num_blocks=hisparse_layout.host_num_blocks,
         hisparse_host_block_stride=hisparse_layout.host_block_stride,
         hisparse_shared_host_pool=hisparse_layout.shared_host_pool,
-        hisparse_dp_pool_dir=session[0] if session else None,
-        hisparse_dp_size=session[1] if session else 1,
-        hisparse_dp_rank=vllm_config.parallel_config.data_parallel_index
-        if session
-        else 0,
+        hisparse_dp_pool=hisparse_layout.dp_pool,
         prefix_cache_retention_interval=(
             vllm_config.cache_config.prefix_cache_retention_interval
         ),

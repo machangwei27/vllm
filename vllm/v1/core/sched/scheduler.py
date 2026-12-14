@@ -68,6 +68,7 @@ from vllm.v1.engine import (
     FinishReason,
 )
 from vllm.v1.kv_cache_interface import (
+    AllocationFailure,
     KVCacheConfig,
     get_reusable_prefix_length,
     is_mamba_prefill_checkpoint_valid,
@@ -700,7 +701,7 @@ class Scheduler(SchedulerInterface):
         return max(num_new_tokens, 0)
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
-        admission = self.kv_cache_manager.begin_scheduling(
+        allocate_slots = self.kv_cache_manager.begin_scheduling(
             prioritize=self.policy == SchedulingPolicy.PRIORITY
         )
         self.current_step += 1
@@ -899,18 +900,16 @@ class Scheduler(SchedulerInterface):
             # Schedule newly needed KV blocks for the request.
             with record_function_or_nullcontext("schedule: allocate_slots"):
                 while True:
-                    new_blocks = self.kv_cache_manager.allocate_slots(
+                    new_blocks = allocate_slots(
                         request,
                         num_new_tokens,
                         num_lookahead_tokens=self.num_lookahead_tokens,
-                        admission=admission,
                     )
 
-                    if new_blocks is not None:
-                        # The request can be scheduled.
-                        break
-
-                    if admission is not None and admission.host_status == "waiting":
+                    if (
+                        isinstance(new_blocks, KVCacheBlocks)
+                        or new_blocks is AllocationFailure.PENDING
+                    ):
                         break
 
                     if (
@@ -975,10 +974,10 @@ class Scheduler(SchedulerInterface):
                         # No more request to preempt. Cannot schedule this request.
                         break
 
-            if new_blocks is None:
-                if admission is not None and admission.host_status == "waiting":
-                    req_index += 1
-                    continue
+            if new_blocks is AllocationFailure.PENDING:
+                req_index += 1
+                continue
+            if not isinstance(new_blocks, KVCacheBlocks):
                 if (
                     self.policy == SchedulingPolicy.PRIORITY
                     and request.status == RequestStatus.PREEMPTED
@@ -1496,7 +1495,7 @@ class Scheduler(SchedulerInterface):
                 # Replayed tokens are already counted in the adopted hit; a
                 # chunk that ends inside the replayed range needs no new slots.
                 num_tokens_past_hit = max(num_new_tokens - num_replay_tokens, 0)
-                new_blocks = self.kv_cache_manager.allocate_slots(
+                new_blocks = allocate_slots(
                     request,
                     num_tokens_past_hit,
                     num_new_computed_tokens=num_new_local_computed_tokens,
@@ -1513,24 +1512,12 @@ class Scheduler(SchedulerInterface):
                     full_sequence_must_fit=self.scheduler_reserve_full_isl,
                     reserved_blocks=reserved_blocks,
                     has_scheduled_reqs=bool(self.running),
-                    admission=admission,
                 )
 
-                if new_blocks is None:
-                    if admission is not None and admission.host_status != "ready":
-                        # This request is ready and counts towards capacity pressure.
-                        self.deferred_waiting.discard(request)
-                    if (
-                        admission is not None
-                        and admission.host_status == "exhausted"
-                        and self._can_preempt_session(request)
-                    ):
-                        request_queue.pop_request()
-                        self._preempt_request(
-                            request, scheduled_timestamp, drop_stale_output=True
-                        )
-                    elif request.has_encoder_inputs:
-                        self.encoder_cache_manager.free(request)
+                if not isinstance(new_blocks, KVCacheBlocks):
+                    self._handle_waiting_allocation_failure(
+                        request, request_queue, new_blocks, scheduled_timestamp
+                    )
                     break
 
                 # KVTransfer: the connector uses this info to determine
@@ -1846,6 +1833,24 @@ class Scheduler(SchedulerInterface):
         if not self.needs_kv_cache_zeroing:
             return None
         return new_block_ids_to_zero or None
+
+    def _handle_waiting_allocation_failure(
+        self,
+        request: Request,
+        request_queue: RequestQueue,
+        failure: AllocationFailure | None,
+        timestamp: float,
+    ) -> None:
+        if failure in (AllocationFailure.PENDING, AllocationFailure.NO_HOST_BLOCKS):
+            # Ready for compute, so this counts towards capacity pressure.
+            self.deferred_waiting.discard(request)
+        if failure is AllocationFailure.NO_HOST_BLOCKS and self._can_preempt_session(
+            request
+        ):
+            request_queue.pop_request()
+            self._preempt_request(request, timestamp, drop_stale_output=True)
+        elif request.has_encoder_inputs:
+            self.encoder_cache_manager.free(request)
 
     def _can_preempt_session(self, request: Request) -> bool:
         # Resumed sessions can pin each other's last page. Once peer recall

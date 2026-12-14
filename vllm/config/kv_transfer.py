@@ -4,7 +4,7 @@
 import enum
 import math
 import uuid
-from dataclasses import field
+from dataclasses import dataclass, field
 from typing import Any, Literal, get_args
 
 from vllm.config.utils import CompileFactors, config
@@ -19,17 +19,12 @@ def _hisparse_extra_config(
 ) -> dict[str, Any] | None:
     if kv_transfer_config is None:
         return None
-    if kv_transfer_config.kv_connector == "MultiConnector":
-        connectors = kv_transfer_config.kv_connector_extra_config.get("connectors", [])
-    else:
-        connectors = [
-            {
-                "kv_connector": kv_transfer_config.kv_connector,
-                "kv_connector_extra_config": (
-                    kv_transfer_config.kv_connector_extra_config
-                ),
-            }
-        ]
+    if kv_transfer_config.kv_connector == "HiSparseConnector":
+        return kv_transfer_config.kv_connector_extra_config
+    if kv_transfer_config.kv_connector != "MultiConnector":
+        return None
+
+    connectors = kv_transfer_config.kv_connector_extra_config.get("connectors", [])
     entries = [
         connector.get("kv_connector_extra_config", {})
         for connector in connectors
@@ -67,7 +62,10 @@ def hisparse_host_pool_gib(
         raise ValueError(
             "HiSparseConnector requires host_pool_gib or node_host_pool_gib"
         )
-    size = float(extra[key])
+    value = extra[key]
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise ValueError(f"HiSparseConnector {key} must be a number")
+    size = float(value)
     if not math.isfinite(size) or size <= 0:
         raise ValueError(f"HiSparseConnector {key} must be finite and positive")
     return size
@@ -105,6 +103,23 @@ def kv_buffer_device_default_factory() -> str:
     from vllm.platforms import current_platform
 
     return current_platform.device_type
+
+
+@dataclass(frozen=True, slots=True)
+class HiSparseDPConfig:
+    """Original node-local DP coordinates, before independent ranks become DP=1."""
+
+    directory: str
+    rank: int
+    world_size: int
+
+    def __post_init__(self) -> None:
+        if (
+            not self.directory
+            or self.world_size < 2
+            or not 0 <= self.rank < self.world_size
+        ):
+            raise ValueError("Invalid HiSparse DP host pool session")
 
 
 @config
@@ -145,10 +160,10 @@ class KVTransferConfig:
     'recompute': reschedule the request to recompute failed blocks
     'fail': immediately fail the request with an error finish reason (default)"""
 
-    _hisparse_dp_session: tuple[str, int] | None = field(
+    _hisparse_dp_session: HiSparseDPConfig | None = field(
         default=None, init=False, repr=False
     )
-    """Shared directory and original DP size assigned by the local launcher."""
+    """Set only inside a local EngineCore process, before KV cache planning."""
 
     def compile_factors(self) -> CompileFactors:
         """This config does not affect the compiled graph.

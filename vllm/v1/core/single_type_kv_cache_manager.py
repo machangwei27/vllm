@@ -37,8 +37,8 @@ from vllm.v1.request import Request
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.config.kv_transfer import HiSparseDPConfig
     from vllm.v1.hisparse.coordinator import HiSparseCoordinator
-    from vllm.v1.hisparse.shared_host_pool import SharedHostBlockAllocator
 
 
 class SingleTypeKVCacheManager(ABC):
@@ -2847,14 +2847,14 @@ class HiSparseSourceManager(FullAttentionManager):
         return []
 
     def bind_host_pool(
-        self, num_blocks: int, allocator: "SharedHostBlockAllocator | None" = None
+        self, num_blocks: int, dp_pool: "HiSparseDPConfig | None" = None
     ) -> None:
         """Replace the device pool this group was built with by a host one."""
         device_pool = self.block_pool
         pool = (
             SharedEventQueueBlockPool
-            if allocator is None
-            else partial(LeasedHostBlockPool, allocator=allocator)
+            if dp_pool is None
+            else partial(LeasedHostBlockPool, dp_pool=dp_pool)
         )
         self.block_pool = pool(
             num_gpu_blocks=num_blocks,

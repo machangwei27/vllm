@@ -140,19 +140,9 @@ class HiSparseCoordinator:
                 self.host_group_id = group_id
                 self.host_manager = manager
                 manager.coordinator = self
-                allocator = None
-                if kv_cache_config.hisparse_dp_pool_dir is not None:
-                    from vllm.v1.hisparse.shared_host_pool import (
-                        SharedHostBlockAllocator,
-                    )
-
-                    allocator = SharedHostBlockAllocator(
-                        kv_cache_config.hisparse_dp_pool_dir,
-                        kv_cache_config.hisparse_dp_rank,
-                        kv_cache_config.hisparse_dp_size,
-                        num_host_blocks,
-                    )
-                manager.bind_host_pool(num_host_blocks, allocator)
+                manager.bind_host_pool(
+                    num_host_blocks, kv_cache_config.hisparse_dp_pool
+                )
         self.transition_watermark = 0
         if self.resident_managers:
             assert self.host_manager is not None

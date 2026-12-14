@@ -18,6 +18,7 @@ import torch
 import vllm.v1.core.kv_cache_manager as kv_cache_manager
 import vllm.v1.core.kv_cache_utils as kv_cache_utils
 from vllm.config import KVTransferConfig, VllmConfig
+from vllm.config.kv_transfer import HiSparseDPConfig
 from vllm.distributed.kv_events import (
     MEDIUM_CPU,
     MEDIUM_GPU,
@@ -69,6 +70,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 from vllm.v1.kv_cache_interface import (
+    AllocationFailure,
     AttentionSpec,
     HiSparsePageSpec,
     KVCacheConfig,
@@ -1523,12 +1525,7 @@ def test_hisparse_dp_cold_prefix_releases_only_after_fence(tmp_path):
     config = make_hisparse_kv_cache_config(32, 5)
     managers = [
         make_kv_cache_manager(
-            replace(
-                config,
-                hisparse_dp_pool_dir=str(tmp_path),
-                hisparse_dp_rank=rank,
-                hisparse_dp_size=2,
-            ),
+            replace(config, hisparse_dp_pool=HiSparseDPConfig(str(tmp_path), rank, 2)),
             max_model_len=128,
             hash_block_size=HISPARSE_BLOCK_SIZE,
         )
@@ -1549,13 +1546,13 @@ def test_hisparse_dp_cold_prefix_releases_only_after_fence(tmp_path):
         consumer.free(peer)
         assert pool.reclamation_target() == 0
         assert consumer.allocate_slots(peer, len(tokens)) is None
-        assert pool.retire_free_blocks(4) == []
+        assert pool.retire_free_blocks() == []
         _publish_hisparse_pages(producer)
         producer.free(req)
         # A finished prefix is still locally visible until explicitly evicted.
         assert producer.get_computed_blocks(peer)[1] == 3 * HISPARSE_BLOCK_SIZE
         assert consumer.get_computed_blocks(peer)[1] == 0
-        retired = pool.retire_free_blocks(4)
+        retired = pool.retire_free_blocks()
         assert set(retired) == allocated
         assert producer.get_computed_blocks(peer)[1] == 0
         assert consumer.allocate_slots(peer, len(tokens)) is None
@@ -1583,14 +1580,10 @@ def test_hisparse_dp_advertises_selected_request_demand(
     tmp_path, prioritize, running, later_priority, expected_demand
 ):
     block = HISPARSE_BLOCK_SIZE
-    config = replace(
-        make_hisparse_kv_cache_config(64, 12),
-        hisparse_dp_pool_dir=str(tmp_path),
-        hisparse_dp_size=2,
-    )
+    config = make_hisparse_kv_cache_config(64, 12)
     donor, manager = (
         make_kv_cache_manager(
-            replace(config, hisparse_dp_rank=rank),
+            replace(config, hisparse_dp_pool=HiSparseDPConfig(str(tmp_path), rank, 2)),
             max_model_len=16 * block,
             hash_block_size=block,
         )
@@ -1606,23 +1599,18 @@ def test_hisparse_dp_advertises_selected_request_demand(
     try:
         # Keep one page for the running request's existing KV, if any.
         held = 10 if running else 11
-        donor_ids = donor_pool.allocator.acquire(held, held)
+        donor_ids = donor_pool.allocator.try_acquire(held, held)
         assert len(donor_ids) == held
         if running:
             assert manager.allocate_slots(later, block) is not None
             later.num_computed_tokens = block
             later.status = RequestStatus.RUNNING
 
-        admission = manager.begin_scheduling(prioritize=prioritize)
-        assert admission is not None
-        first_blocks = manager.allocate_slots(
-            first, block, full_sequence_must_fit=True, admission=admission
-        )
-        assert first_blocks is None
-        assert admission.host_blocks == 10
+        allocate = manager.begin_scheduling(prioritize=prioritize)
+        first_result = allocate(first, block, full_sequence_must_fit=True)
+        assert first_result is AllocationFailure.PENDING
         assert donor_pool.reclamation_target() == 10
-        assert manager.allocate_slots(later, block, admission=admission) is None
-        assert admission.host_blocks == 1
+        assert allocate(later, block) is AllocationFailure.PENDING
         assert donor_pool.reclamation_target() == expected_demand
 
         if expected_demand == 10:
@@ -1630,8 +1618,7 @@ def test_hisparse_dp_advertises_selected_request_demand(
             assert manager.allocate_slots(later, block) is None
             assert donor_pool.reclamation_target() == 9
             manager.free(first)
-            assert manager.allocate_slots(later, block, admission=admission) is not None
-            assert admission.host_status == "ready"
+            assert manager.allocate_slots(later, block) is not None
         else:
             if running:
                 manager.free(later)
@@ -1648,14 +1635,14 @@ def test_hisparse_dp_advertises_selected_request_demand(
 
 @pytest.mark.skip_global_cleanup
 def test_hisparse_dp_device_admission_failure_returns_unused_grant(tmp_path):
-    base = replace(
-        make_hisparse_kv_cache_config(2, 5),
-        hisparse_dp_pool_dir=str(tmp_path),
-        hisparse_dp_size=2,
-    )
+    base = make_hisparse_kv_cache_config(2, 5)
     managers = [
         make_kv_cache_manager(
-            replace(base, hisparse_dp_rank=rank, num_blocks=device_blocks),
+            replace(
+                base,
+                hisparse_dp_pool=HiSparseDPConfig(str(tmp_path), rank, 2),
+                num_blocks=device_blocks,
+            ),
             max_model_len=128,
             hash_block_size=HISPARSE_BLOCK_SIZE,
         )
@@ -1665,6 +1652,10 @@ def test_hisparse_dp_device_admission_failure_returns_unused_grant(tmp_path):
     tokens = list(range(4 * HISPARSE_BLOCK_SIZE))
     req = make_request("request", tokens, HISPARSE_BLOCK_SIZE, sha256)
     try:
+        result = first.allocate_slots(
+            req, 1, full_sequence_must_fit=True, return_failure=True
+        )
+        assert result is AllocationFailure.NO_DEVICE_BLOCKS
         assert first.allocate_slots(req, 1, full_sequence_must_fit=True) is None
         assert _allocate_scheduled(second, req, len(tokens))
         assert set(second.get_block_ids(req.request_id)[0]) == {1, 2, 3, 4}

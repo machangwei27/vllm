@@ -73,11 +73,17 @@ it returns the unused grant. A replica advertises one pending request at a
 time. The allocator protects earlier requests across replicas and lets newer
 requests use the surplus.
 
-Idle and busy replicas can each claim part of the oldest outstanding deficit.
-They evict the selected pages from their local prefix cache and wait for their
-workers to finish using the pages before releasing the IDs. The scheduler
-allows time for a peer to poll before falling back to local preemption. A
-resumed streaming session can replay its token history to free pinned pages.
+Replicas with leased pages reply to the oldest pending request. A replica
+with no free pages also replies. Busy engines check for requests on each
+step. Idle engines periodically wake up to do the same. A donor removes
+the pages it can spare from its local prefix cache, drains in-flight work
+and waits for the device fence before returning the IDs.
+
+The scheduler defers the request while replies are outstanding or the
+promised pages can cover the deficit. Once the replies confirm a shortage,
+the requester yields its place in the queue. Running requests follow the
+normal local preemption policy. A resumed streaming session can release its
+KV and replay its token history. New waiting requests stay queued.
 
 This mode requires a single local multiprocess launch, with PP, PCP and DCP
 set to one. Each replica keeps its own TP host writer. Worker failure ends

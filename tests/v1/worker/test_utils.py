@@ -22,6 +22,7 @@ from vllm.config import (
     ParallelConfig,
     VllmConfig,
 )
+from vllm.config.kv_transfer import HiSparseDPConfig
 from vllm.config.mamba import MambaBackendEnum, MambaConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse import (
     worker as hisparse_worker_module,
@@ -466,7 +467,7 @@ def test_shared_host_pool_registers_layer_spans_in_one_backing(monkeypatch):
     )
     config = SimpleNamespace(
         hisparse_shared_host_pool=True,
-        hisparse_dp_pool_dir=None,
+        hisparse_dp_pool=None,
         hisparse_host_num_blocks=4,
         hisparse_host_block_stride=16,
         kv_cache_tensors=[
@@ -545,7 +546,7 @@ def _dp_host_cache_config(tmp_path):
         kv_cache_groups=[new_kv_cache_group(layers, spec, host_resident=True)],
         hisparse_host_num_blocks=2,
         hisparse_host_block_stride=mmap.PAGESIZE,
-        hisparse_dp_pool_dir=str(tmp_path),
+        hisparse_dp_pool=HiSparseDPConfig(str(tmp_path), 0, 2),
         hisparse_shared_host_pool=True,
     )
 
