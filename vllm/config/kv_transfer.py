@@ -35,14 +35,16 @@ def _hisparse_extra_config(
     return entries[0] if entries else None
 
 
-def hisparse_node_pool_enabled(kv_transfer_config: "KVTransferConfig | None") -> bool:
-    extra = _hisparse_extra_config(kv_transfer_config)
-    return extra is not None and "node_host_pool_gib" in extra
+@dataclass(frozen=True, slots=True)
+class HiSparseHostPoolBudget:
+    gib: float
+    node_shared: bool
 
 
-def hisparse_host_pool_gib(
+def get_hisparse_host_pool_budget(
     kv_transfer_config: "KVTransferConfig | None",
-) -> float | None:
+) -> HiSparseHostPoolBudget | None:
+    """Resolve the configured size and its scope together for launch and planning."""
     extra = _hisparse_extra_config(kv_transfer_config)
     if extra is None:
         return None
@@ -68,7 +70,14 @@ def hisparse_host_pool_gib(
     size = float(value)
     if not math.isfinite(size) or size <= 0:
         raise ValueError(f"HiSparseConnector {key} must be finite and positive")
-    return size
+    return HiSparseHostPoolBudget(size, node_shared=key == "node_host_pool_gib")
+
+
+def hisparse_host_pool_gib(
+    kv_transfer_config: "KVTransferConfig | None",
+) -> float | None:
+    budget = get_hisparse_host_pool_budget(kv_transfer_config)
+    return budget.gib if budget is not None else None
 
 
 class KVCacheAccess(enum.IntFlag):
@@ -106,7 +115,7 @@ def kv_buffer_device_default_factory() -> str:
 
 
 @dataclass(frozen=True, slots=True)
-class HiSparseDPConfig:
+class HiSparseHostPoolSession:
     """Original node-local DP coordinates, before independent ranks become DP=1."""
 
     directory: str
@@ -160,7 +169,7 @@ class KVTransferConfig:
     'recompute': reschedule the request to recompute failed blocks
     'fail': immediately fail the request with an error finish reason (default)"""
 
-    _hisparse_dp_session: HiSparseDPConfig | None = field(
+    _hisparse_host_pool_session: HiSparseHostPoolSession | None = field(
         default=None, init=False, repr=False
     )
     """Set only inside a local EngineCore process, before KV cache planning."""

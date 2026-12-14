@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import itertools
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -28,6 +28,7 @@ from vllm.v1.hisparse.types import (
     SparseKVRowMirror,
 )
 from vllm.v1.kv_cache_interface import (
+    AllocationFailure,
     KVCacheConfig,
 )
 from vllm.v1.request import Request
@@ -141,8 +142,17 @@ class HiSparseCoordinator:
                 self.host_manager = manager
                 manager.coordinator = self
                 manager.bind_host_pool(
-                    num_host_blocks, kv_cache_config.hisparse_dp_pool
+                    num_host_blocks, kv_cache_config.hisparse_host_pool_session
                 )
+        self.leased_host_pool: LeasedHostBlockPool | None = None
+        if self.host_manager is not None and self.host_manager.uses_shared_host_pool:
+            assert isinstance(self.host_manager.block_pool, LeasedHostBlockPool)
+            self.leased_host_pool = self.host_manager.block_pool
+        self.should_replace_host_waiter: Callable[[Request, Request], bool] | None = (
+            None
+        )
+        self._host_waiter: Request | None = None
+        self._host_waiter_seen = False
         self.transition_watermark = 0
         if self.resident_managers:
             assert self.host_manager is not None
@@ -258,6 +268,69 @@ class HiSparseCoordinator:
             return
         assert self.host_manager is not None
         self.host_manager.block_pool.free_blocks(reversed(blocks))
+
+    def new_step_starts(self) -> None:
+        if self._host_waiter is not None:
+            # Other scheduling gates may have skipped this request for a full step.
+            if not self._host_waiter_seen:
+                self.cancel_host_demand()
+            self._host_waiter_seen = False
+
+    def cancel_host_demand(self, request: Request | None = None) -> None:
+        """Withdraw a request's recall, or any outstanding recall when idle."""
+        # A waiter may have no allocated pages yet. A late cancellation must
+        # not withdraw the ticket of a new request that reused the same ID.
+        waiter = self._host_waiter
+        if waiter is None or (request is not None and waiter is not request):
+            return
+        assert self.leased_host_pool is not None
+        self.leased_host_pool.clear_demand()
+        self._host_waiter = None
+        self._host_waiter_seen = False
+
+    def reserve_host_blocks(
+        self, request: Request, required: int
+    ) -> list[int] | AllocationFailure:
+        pool = self.leased_host_pool
+        assert pool is not None
+        waiter = self._host_waiter
+        if waiter is not None and required <= pool.get_num_free_blocks():
+            # A local hit must not cancel another request's pending recall.
+            self.cancel_host_demand(request)
+            return []
+
+        if waiter is not None and waiter is not request:
+            replace_waiter = self.should_replace_host_waiter
+            if replace_waiter is None or not replace_waiter(request, waiter):
+                return AllocationFailure.DEFERRED
+            # A different owner needs fresh replies even for an identical deficit.
+            self.cancel_host_demand()
+
+        grant = pool.ensure_free_blocks(required)
+        self._host_waiter_seen = grant is AllocationFailure.DEFERRED
+        self._host_waiter = request if self._host_waiter_seen else None
+        return grant
+
+    def rollback_grant(self, grant: list[int]) -> None:
+        assert self.leased_host_pool is not None
+        self.leased_host_pool.rollback_grant(grant)
+
+    def prepare_host_block_reclamation(self, *, idle: bool) -> bool:
+        assert self.leased_host_pool is not None
+        if idle:
+            self.cancel_host_demand()
+        return self.leased_host_pool.retire_free_blocks(
+            keep_free=self.reserved_import_pages
+        )
+
+    def finish_host_block_reclamation(self) -> None:
+        assert self.leased_host_pool is not None
+        self.leased_host_pool.release_retired_blocks()
+
+    def shutdown(self) -> None:
+        # Closing the mapping must never publish an unfenced lease.
+        if self.leased_host_pool is not None:
+            self.leased_host_pool.close()
 
     def get_host_block_pool(self) -> BlockPool | None:
         manager = self.host_manager
@@ -1153,7 +1226,7 @@ def get_hisparse_coordinator(
     )
     if coordinator.host_manager is None:
         raise ValueError("No HiSparse cache group is configured.")
-    if isinstance(coordinator.host_manager.block_pool, LeasedHostBlockPool):
-        kv_cache_manager.leased_host_pool = coordinator.host_manager.block_pool
+    if coordinator.leased_host_pool is not None:
+        kv_cache_manager.host_block_manager = coordinator
     kv_cache_manager.reclaim_blocks = coordinator.try_preallocate_hot
     return coordinator

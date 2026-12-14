@@ -17,6 +17,7 @@ from vllm.v1.kv_cache_interface import AllocationFailure
 _HEADER = struct.Struct("=8sQQ")
 _MAGIC = b"HiSpDP03"
 _WORD_SIZE = struct.calcsize("=Q")
+_ISSUED_BLOCKS, _RETURNED_BLOCKS, _LAST_TICKET = range(3)
 
 
 class SharedHostBlockAllocator:
@@ -54,7 +55,7 @@ class SharedHostBlockAllocator:
         """Initialize or validate the launch geometry under the file lock."""
         header = _HEADER.pack(_MAGIC, world_size, self.num_blocks)
         # Compute the offsets once. All arrays are views of this mapping.
-        active = 3  # issued IDs, returned IDs and last ticket
+        active = _LAST_TICKET + 1
         held = active + world_size
         demands = held + world_size
         tickets = demands + world_size
@@ -107,7 +108,12 @@ class SharedHostBlockAllocator:
                 fcntl.flock(self._fd, fcntl.LOCK_UN)
 
     def _free_count(self) -> int:
-        return self.num_blocks - 1 - self._counters[0] + self._counters[1]
+        return (
+            self.num_blocks
+            - 1
+            - self._counters[_ISSUED_BLOCKS]
+            + self._counters[_RETURNED_BLOCKS]
+        )
 
     def _set_demand(self, required: int) -> None:
         if required == self._demand[self.rank]:
@@ -115,8 +121,8 @@ class SharedHostBlockAllocator:
         # A ticket identifies one deficit as well as its place in the queue.
         # An acknowledgement for a cancelled or resized deficit cannot match.
         if required:
-            self._counters[2] += 1
-            self._tickets[self.rank] = self._counters[2]
+            self._counters[_LAST_TICKET] += 1
+            self._tickets[self.rank] = self._counters[_LAST_TICKET]
         else:
             self._tickets[self.rank] = 0
         self._demand[self.rank] = required
@@ -140,7 +146,7 @@ class SharedHostBlockAllocator:
             if self._demand[self.rank] not in (0, required):
                 self._set_demand(0)
             free = self._free_count()
-            ticket = self._tickets[self.rank] or self._counters[2] + 1
+            ticket = self._tickets[self.rank] or self._counters[_LAST_TICKET] + 1
             reserved = sum(
                 self._demand[rank]
                 for rank, other in enumerate(self._tickets)
@@ -156,17 +162,17 @@ class SharedHostBlockAllocator:
     def _request_reclamation(self, required: int, free: int) -> AllocationFailure:
         self._set_demand(required)
         if self._oldest_waiter() != self.rank:
-            return AllocationFailure.PENDING
+            return AllocationFailure.DEFERRED
         # Claimed pages are still owned by their donors until the fence.
         if free + sum(self._claims) >= required:
-            return AllocationFailure.PENDING
+            return AllocationFailure.DEFERRED
 
         ticket = self._tickets[self.rank]
         for rank, held in enumerate(self._held):
             if rank == self.rank or not self._attached[rank]:
                 continue
             if held > self._claims[rank] and self._ack[rank] != ticket:
-                return AllocationFailure.PENDING
+                return AllocationFailure.DEFERRED
 
         # No donor can cover the remaining deficit. Yield our position so
         # a smaller request in another replica can make progress.
@@ -174,20 +180,28 @@ class SharedHostBlockAllocator:
         return AllocationFailure.NO_HOST_BLOCKS
 
     def _take_blocks(self, count: int) -> list[int]:
-        returned = self._counters[1]
+        returned = self._counters[_RETURNED_BLOCKS]
         recycled = min(count, returned)
         ids = list(self._returned[returned - recycled : returned])
-        issued = self._counters[0]
+        issued = self._counters[_ISSUED_BLOCKS]
         fresh = count - recycled
         ids.extend(range(issued + 1, issued + fresh + 1))
         for block_id in ids:
             self._owner[block_id] = self.rank + 1
-        self._counters[0] = issued + fresh
-        self._counters[1] = returned - recycled
+        self._counters[_ISSUED_BLOCKS] = issued + fresh
+        self._counters[_RETURNED_BLOCKS] = returned - recycled
         self._held[self.rank] += count
         return ids
 
-    def release(self, ids: Iterable[int], *, reclaimed: bool = False) -> None:
+    def rollback_grant(self, ids: Iterable[int]) -> None:
+        """Return newly granted IDs that have never been used by the device."""
+        self._release(ids, reclaimed=False)
+
+    def complete_reclamation(self, ids: Iterable[int]) -> None:
+        """Return the isolated batch after all workers completed their fence."""
+        self._release(ids, reclaimed=True)
+
+    def _release(self, ids: Iterable[int], *, reclaimed: bool) -> None:
         """Atomically return a batch of drained blocks owned by this rank."""
         ids = list(ids)
         if len(set(ids)) != len(ids) or any(
@@ -206,12 +220,12 @@ class SharedHostBlockAllocator:
             elif self._claims[self.rank]:
                 # During a drain the rank must return the isolated batch first.
                 raise ValueError("Claimed pages require a completed device fence")
-            end = self._counters[1]
+            end = self._counters[_RETURNED_BLOCKS]
             for i in ids:
                 self._owner[i] = 0
                 self._returned[end] = i
                 end += 1
-            self._counters[1] = end
+            self._counters[_RETURNED_BLOCKS] = end
             self._held[self.rank] -= len(ids)
 
     def _shortfall(self, owner: int | None) -> int:
@@ -232,7 +246,7 @@ class SharedHostBlockAllocator:
         with self._locked():
             return self._shortfall(self._oldest_waiter())
 
-    def claim_reclamation(self, available: int) -> int:
+    def respond_to_recall(self, available: int) -> int:
         """Reply to the current ticket, even when all local pages are pinned."""
         if available < 0:
             raise ValueError("Available page count must be non-negative")

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
+from typing import NamedTuple
 
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.block_pool import BlockPool
@@ -81,6 +82,11 @@ def replay_boundaries(
     return resend, num_prompt_tokens
 
 
+class BlockRequirements(NamedTuple):
+    device_blocks: int
+    host_blocks: int
+
+
 class KVCacheCoordinator(ABC):
     """Coordinate the KV cache of different KV cache groups."""
 
@@ -101,9 +107,6 @@ class KVCacheCoordinator(ABC):
         num_hash_lookahead_tokens: int = 0,
     ):
         self.kv_cache_config = kv_cache_config
-        self._leased_group_id: int | None = None
-        if kv_cache_config.hisparse_dp_pool is not None:
-            (self._leased_group_id,) = kv_cache_config.host_group_ids
         # The scheduling granularity (LCM of all group block sizes), must be a multiple
         # of the hash_block_size and the block size of each group.
         assert scheduler_block_size % hash_block_size == 0 and all(
@@ -162,7 +165,7 @@ class KVCacheCoordinator(ABC):
         prefill_end: int = 0,
     ) -> int:
         """Return only the device demand for reservation and scheduling probes."""
-        device_blocks, _ = self.get_block_requirements(
+        requirements = self.get_block_requirements(
             request_id,
             num_tokens,
             new_computed_blocks,
@@ -173,7 +176,7 @@ class KVCacheCoordinator(ABC):
             apply_admission_cap=apply_admission_cap,
             prefill_end=prefill_end,
         )
-        return device_blocks
+        return requirements.device_blocks
 
     def get_block_requirements(
         self,
@@ -186,7 +189,7 @@ class KVCacheCoordinator(ABC):
         num_tokens_main_model: int,
         apply_admission_cap: bool = False,
         prefill_end: int = 0,
-    ) -> tuple[int, int]:
+    ) -> BlockRequirements:
         """Calculate demand without reserving any leases.
 
         Args:
@@ -252,11 +255,11 @@ class KVCacheCoordinator(ABC):
                     apply_admission_cap=apply_admission_cap,
                     prefill_end=prefill_end,
                 )
-                if i == self._leased_group_id:
-                    host_blocks = required
+                if manager.uses_shared_host_pool:
+                    host_blocks += required
                 else:
                     num_blocks_to_allocate += required
-        return num_blocks_to_allocate, host_blocks
+        return BlockRequirements(num_blocks_to_allocate, host_blocks)
 
     def allocate_new_computed_blocks(
         self,
@@ -403,7 +406,7 @@ class KVCacheCoordinator(ABC):
 
         """
         for manager in self.single_type_managers:
-            manager.cache_blocks_on_free(request)
+            manager.prepare_to_free(request)
             manager.free(request.request_id)
 
     def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:
@@ -422,7 +425,7 @@ class KVCacheCoordinator(ABC):
         """
         blocks: list[KVCacheBlock] = []
         for manager in self.single_type_managers:
-            manager.cache_blocks_on_free(request)
+            manager.prepare_to_free(request)
             blocks.extend(manager.pop_blocks_for_free(request.request_id))
         return blocks
 

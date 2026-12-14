@@ -22,7 +22,7 @@ from vllm.config import (
     ParallelConfig,
     VllmConfig,
 )
-from vllm.config.kv_transfer import HiSparseDPConfig
+from vllm.config.kv_transfer import HiSparseHostPoolSession
 from vllm.config.mamba import MambaBackendEnum, MambaConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse import (
     worker as hisparse_worker_module,
@@ -467,7 +467,7 @@ def test_shared_host_pool_registers_layer_spans_in_one_backing(monkeypatch):
     )
     config = SimpleNamespace(
         hisparse_shared_host_pool=True,
-        hisparse_dp_pool=None,
+        hisparse_host_pool_session=None,
         hisparse_host_num_blocks=4,
         hisparse_host_block_stride=16,
         kv_cache_tensors=[
@@ -546,7 +546,7 @@ def _dp_host_cache_config(tmp_path):
         kv_cache_groups=[new_kv_cache_group(layers, spec, host_resident=True)],
         hisparse_host_num_blocks=2,
         hisparse_host_block_stride=mmap.PAGESIZE,
-        hisparse_dp_pool=HiSparseDPConfig(str(tmp_path), 0, 2),
+        hisparse_host_pool_session=HiSparseHostPoolSession(str(tmp_path), 0, 2),
         hisparse_shared_host_pool=True,
     )
 
@@ -596,7 +596,6 @@ def test_dp_host_region_survives_creating_worker_and_rejects_layout_mismatch(
                 worker.join()
     device = MagicMock(spec=HiSparseBackend)
     device.supports_node_host_pool.return_value = True
-    device.pin_node_host_tensor.return_value = True
     monkeypatch.setattr(hisparse_runtime_module, "get_hisparse_backend", lambda: device)
     monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
     host = hisparse_runtime_module.HiSparseHostPool(
@@ -605,7 +604,10 @@ def test_dp_host_region_survives_creating_worker_and_rejects_layout_mismatch(
     try:
         assert host.allocate(4096)[:2].tolist() == [17, 18]
         assert host.allocate(4096).data_ptr() == host.registered.data_ptr()
-        device.pin_node_host_tensor.assert_called_once_with(host.registered)
+        assert [
+            call.args[0].data_ptr() for call in device.pin_tensor.call_args_list
+        ] == [tensor.data_ptr() for tensor in host.pinned]
+        assert sum(tensor.nbytes for tensor in host.pinned) == host.registered.nbytes
     finally:
         hisparse_runtime_module.release_pinned_state(host.pinned, host.shared_region)
     config.kv_cache_tensors[0].layers.reverse()

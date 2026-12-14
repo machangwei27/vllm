@@ -18,7 +18,7 @@ import torch
 import vllm.v1.core.kv_cache_manager as kv_cache_manager
 import vllm.v1.core.kv_cache_utils as kv_cache_utils
 from vllm.config import KVTransferConfig, VllmConfig
-from vllm.config.kv_transfer import HiSparseDPConfig
+from vllm.config.kv_transfer import HiSparseHostPoolSession
 from vllm.distributed.kv_events import (
     MEDIUM_CPU,
     MEDIUM_GPU,
@@ -320,7 +320,7 @@ def _allocate_scheduled(
     num_new_computed_tokens: int = 0,
     num_external_computed_tokens: int = 0,
     **kwargs,
-) -> KVCacheBlocks | None:
+) -> KVCacheBlocks | AllocationFailure | None:
     """`allocate_slots` plus the per-step residency work the connector runs."""
     blocks = manager.allocate_slots(
         request,
@@ -329,9 +329,7 @@ def _allocate_scheduled(
         num_external_computed_tokens=num_external_computed_tokens,
         **kwargs,
     )
-    if isinstance(blocks, AllocationFailure):
-        return None
-    if blocks is None or kwargs.get("delay_cache_blocks"):
+    if not isinstance(blocks, KVCacheBlocks) or kwargs.get("delay_cache_blocks"):
         return blocks
     num_computed_tokens = min(
         request.num_computed_tokens
@@ -701,7 +699,7 @@ def test_connector_completes_partial_prefix_without_importing_missing_host_kv(
 def allocate_external_prefix(
     manager: KVCacheManager, request: Request, num_tokens: int
 ) -> KVCacheBlocks | None:
-    return _allocate_scheduled(
+    blocks = _allocate_scheduled(
         manager,
         request,
         num_new_tokens=0,
@@ -709,6 +707,9 @@ def allocate_external_prefix(
         delay_cache_blocks=True,
         full_sequence_must_fit=True,
     )
+    # External imports are supported only with a private host pool.
+    assert not isinstance(blocks, AllocationFailure)
+    return blocks
 
 
 @pytest.mark.parametrize("num_tokens", [1, 15, 16, 17, 31, 32, 33, 127])
@@ -1527,27 +1528,42 @@ def test_hisparse_dp_cold_prefix_releases_only_after_fence(tmp_path):
     config = make_hisparse_kv_cache_config(32, 5)
     managers = [
         make_kv_cache_manager(
-            replace(config, hisparse_dp_pool=HiSparseDPConfig(str(tmp_path), rank, 2)),
+            replace(
+                config,
+                hisparse_host_pool_session=HiSparseHostPoolSession(
+                    str(tmp_path), rank, 2
+                ),
+            ),
             max_model_len=128,
             hash_block_size=HISPARSE_BLOCK_SIZE,
         )
         for rank in range(2)
     ]
     producer, consumer = managers
-    pool, peer_pool = (manager.leased_host_pool for manager in managers)
+    pool, peer_pool = (
+        get_hisparse_coordinator(manager).leased_host_pool for manager in managers
+    )
     assert pool is not None and peer_pool is not None
     tokens = list(range(4 * HISPARSE_BLOCK_SIZE))
     req = make_request("producer", tokens, HISPARSE_BLOCK_SIZE, sha256)
     peer = make_request("peer", tokens, HISPARSE_BLOCK_SIZE, sha256)
     try:
-        assert _allocate_scheduled(producer, req, len(tokens))
+        assert isinstance(
+            _allocate_scheduled(producer, req, len(tokens)), KVCacheBlocks
+        )
         allocated = set(producer.get_block_ids(req.request_id)[0])
         assert allocated == {1, 2, 3, 4}
-        assert consumer.allocate_slots(peer, len(tokens)) is AllocationFailure.PENDING
-        assert pool.reclamation_target() == 4
+        assert (
+            _allocate_scheduled(consumer, peer, len(tokens))
+            is AllocationFailure.DEFERRED
+        )
+        assert pool.allocator.reclamation_target() == 4
         consumer.free(peer)
-        assert pool.reclamation_target() == 0
-        assert consumer.allocate_slots(peer, len(tokens)) is AllocationFailure.PENDING
+        assert pool.allocator.reclamation_target() == 0
+        assert (
+            _allocate_scheduled(consumer, peer, len(tokens))
+            is AllocationFailure.DEFERRED
+        )
         assert not pool.retire_free_blocks()
         _publish_hisparse_pages(producer)
         producer.free(req)
@@ -1557,11 +1573,16 @@ def test_hisparse_dp_cold_prefix_releases_only_after_fence(tmp_path):
         assert pool.retire_free_blocks()
         assert pool.get_num_free_blocks() == 0
         assert producer.get_computed_blocks(peer)[1] == 0
-        assert consumer.allocate_slots(peer, len(tokens)) is AllocationFailure.PENDING
+        assert (
+            _allocate_scheduled(consumer, peer, len(tokens))
+            is AllocationFailure.DEFERRED
+        )
         pool.release_retired_blocks()
         assert pool.get_usage() == 0
         assert pool.reset_prefix_cache()
-        assert _allocate_scheduled(consumer, peer, len(tokens))
+        assert isinstance(
+            _allocate_scheduled(consumer, peer, len(tokens)), KVCacheBlocks
+        )
         assert set(consumer.get_block_ids(peer.request_id)[0]) == allocated
     finally:
         pool.close()
@@ -1569,13 +1590,16 @@ def test_hisparse_dp_cold_prefix_releases_only_after_fence(tmp_path):
 
 
 @pytest.mark.skip_global_cleanup
-def test_hisparse_dp_device_admission_failure_returns_unused_grant(tmp_path):
+@pytest.mark.parametrize("raises", [False, True])
+def test_hisparse_dp_device_admission_failure_returns_unused_grant(tmp_path, raises):
     base = make_hisparse_kv_cache_config(2, 5)
     managers = [
         make_kv_cache_manager(
             replace(
                 base,
-                hisparse_dp_pool=HiSparseDPConfig(str(tmp_path), rank, 2),
+                hisparse_host_pool_session=HiSparseHostPoolSession(
+                    str(tmp_path), rank, 2
+                ),
                 num_blocks=device_blocks,
             ),
             max_model_len=128,
@@ -1587,13 +1611,21 @@ def test_hisparse_dp_device_admission_failure_returns_unused_grant(tmp_path):
     tokens = list(range(4 * HISPARSE_BLOCK_SIZE))
     req = make_request("request", tokens, HISPARSE_BLOCK_SIZE, sha256)
     try:
-        assert first.allocate_slots(req, 1, full_sequence_must_fit=True) is None
-        assert _allocate_scheduled(second, req, len(tokens))
+        if raises:
+
+            def fail_reclamation(request_id: str, deficit: int, available: int) -> bool:
+                raise RuntimeError("device reclamation failed")
+
+            first.reclaim_blocks = fail_reclamation
+            with pytest.raises(RuntimeError, match="device reclamation failed"):
+                first.allocate_slots(req, 1, full_sequence_must_fit=True)
+        else:
+            assert first.allocate_slots(req, 1, full_sequence_must_fit=True) is None
+        assert isinstance(_allocate_scheduled(second, req, len(tokens)), KVCacheBlocks)
         assert set(second.get_block_ids(req.request_id)[0]) == {1, 2, 3, 4}
     finally:
         for manager in managers:
-            assert manager.leased_host_pool is not None
-            manager.leased_host_pool.close()
+            get_hisparse_coordinator(manager).shutdown()
 
 
 @pytest.mark.parametrize("failed", [False, True])

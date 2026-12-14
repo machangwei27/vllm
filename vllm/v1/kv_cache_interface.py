@@ -22,7 +22,7 @@ from vllm.v1.kv_cache_layout import _DIM_B, _DIM_L, KVCacheLayout
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-    from vllm.config.kv_transfer import HiSparseDPConfig
+    from vllm.config.kv_transfer import HiSparseHostPoolSession
     from vllm.v1.attention.backend import MultipleOf
     from vllm.v1.core.single_type_kv_cache_manager import SingleTypeKVCacheManager
 
@@ -652,7 +652,7 @@ class KVCacheTensor:
 class AllocationFailure(Enum):
     """Shared host allocation outcomes that affect scheduling."""
 
-    PENDING = auto()
+    DEFERRED = auto()
     NO_HOST_BLOCKS = auto()
 
 
@@ -873,9 +873,9 @@ class KVCacheConfig:
     """Physical bytes between consecutive HiSparse host blocks."""
 
     hisparse_shared_host_pool: bool = False
-    """Whether local TP ranks share one physical HiSparse host pool."""
+    """Whether to map shared host storage, including DP pools with TP=1."""
 
-    hisparse_dp_pool: HiSparseDPConfig | None = None
+    hisparse_host_pool_session: HiSparseHostPoolSession | None = None
     """Shared host storage and allocator coordinates for this DP replica."""
 
     kv_tp_replicas: int = 1

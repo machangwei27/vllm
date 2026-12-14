@@ -67,20 +67,26 @@ stable block IDs from the same pool. Each replica keeps its own prefix hashes,
 device indexer and hot cache. Sending a prompt to a cold second replica still
 performs prefill.
 
+The connector reports host cache usage per replica. For example, a replica
+using 8 of its 16 leased pages reports 50% usage, regardless of node capacity.
+Pages isolated for return count as in use until the device fence succeeds.
+
 The scheduler checks both the full-sequence and step requirements before
 requesting a lease for the larger host deficit. If device admission then fails,
 it returns the unused grant. A replica advertises one pending request at a
 time. Its scheduler gives running requests precedence over waiting requests.
 Within each group, FCFS keeps the current applicant and priority scheduling
-can replace it with a higher-priority request. A replacement needs new peer
-replies even if the block count is unchanged. The allocator protects older
-outstanding requests across replicas and lets newer requests use the surplus.
+uses the normal request ordering, breaking ties by arrival time and request
+ID. A replacement needs fresh replies even if the block count is unchanged.
+The allocator protects older outstanding requests across replicas and lets
+newer requests use the surplus.
 
 Replicas with leased pages reply to the oldest pending request. A replica
 with no free pages also replies. Busy engines check for requests on each
 step. Idle engines periodically wake up to do the same. A donor removes
 the pages it can spare from its local prefix cache, drains in-flight work
-and waits for the device fence before returning the IDs.
+and submits pending draft writes before synchronizing every worker device.
+If a worker fails to synchronize, the isolated IDs stay with the donor.
 
 The scheduler defers the request while replies are outstanding or the
 promised pages can cover the deficit. Once the replies confirm a shortage,

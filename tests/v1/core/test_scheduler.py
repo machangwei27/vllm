@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import dataclasses
+import queue
 import random
+from collections import deque
 from concurrent.futures import Future
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -22,7 +24,7 @@ from vllm.config import (
     SpeculativeConfig,
     VllmConfig,
 )
-from vllm.config.kv_transfer import HiSparseDPConfig
+from vllm.config.kv_transfer import HiSparseHostPoolSession
 from vllm.config.watermarking import WatermarkConfig
 from vllm.distributed.aux_output_connector.connector import (
     AuxOutputSchedulerConnector,
@@ -67,7 +69,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     SlidingWindowManager,
 )
 from vllm.v1.engine import CheckpointState, FinishReason
-from vllm.v1.engine.core import EngineCore
+from vllm.v1.engine.core import EngineCore, EngineCoreProc, EngineShutdownState
 from vllm.v1.executor.uniproc_executor import UniProcExecutor
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 from vllm.v1.kv_cache_interface import (
@@ -2554,11 +2556,14 @@ def test_preempt_during_execution():
 @contextmanager
 def _shared_host_scheduler(tmp_path, host_blocks=5, policy="fcfs"):
     from tests.v1.core.test_prefix_caching import make_hisparse_kv_cache_config
+    from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import (
+        HiSparseConnector,
+    )
     from vllm.v1.hisparse.shared_host_pool import SharedHostBlockAllocator
 
     config = dataclasses.replace(
         make_hisparse_kv_cache_config(64, host_blocks),
-        hisparse_dp_pool=HiSparseDPConfig(str(tmp_path), 0, 2),
+        hisparse_host_pool_session=HiSparseHostPoolSession(str(tmp_path), 0, 2),
     )
     (tmp_path / "config.json").write_text(
         '{"architectures": ["OPTForCausalLM"], "model_type": "opt"}'
@@ -2571,20 +2576,82 @@ def _shared_host_scheduler(tmp_path, host_blocks=5, policy="fcfs"):
         max_model_len=256,
         max_num_batched_tokens=256,
     )
+    template.vllm_config.kv_transfer_config = KVTransferConfig(
+        kv_connector="HiSparseConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"node_host_pool_gib": 1.0},
+    )
     scheduler = Scheduler(
         vllm_config=template.vllm_config,
         kv_cache_config=config,
         structured_output_manager=template.structured_output_manager,
         block_size=16,
     )
-    pool = scheduler.kv_cache_manager.leased_host_pool
-    assert pool is not None
+    connector = scheduler.get_kv_connector()
+    assert isinstance(connector, HiSparseConnector)
+    assert connector.connector_scheduler is not None
+    coordinator = connector.connector_scheduler.coordinator
+    assert coordinator is not None
+    assert scheduler.kv_cache_manager.host_block_manager is coordinator
     peer = SharedHostBlockAllocator(tmp_path, 1, 2, host_blocks)
     try:
         yield scheduler, peer
     finally:
         peer.close()
-        pool.close()
+        connector.shutdown()
+
+
+def _host_model_output(output: SchedulerOutput, token: int) -> ModelRunnerOutput:
+    """Complete one request's scheduled page transfers as a single worker."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import (
+        HiSparseConnectorMetadata,
+        HiSparseConnectorWorkerMetadata,
+    )
+
+    (request_id,) = output.num_scheduled_tokens
+    metadata = output.kv_connector_metadata
+    assert isinstance(metadata, HiSparseConnectorMetadata)
+    transfers = metadata.command.page_transfers if metadata.command else ()
+    counts = {transfer.transfer_id: 1 for transfer in transfers}
+    return ModelRunnerOutput(
+        req_ids=[request_id],
+        sampled_token_ids=[[token]],
+        kv_connector_output=KVConnectorOutput(
+            kv_connector_worker_meta=HiSparseConnectorWorkerMetadata(
+                enqueued_transfer_counts=counts,
+                completed_transfer_counts=counts,
+            )
+        ),
+    )
+
+
+@pytest.mark.parametrize("delayed", [False, True])
+def test_shared_host_cancel_unallocated_waiter(tmp_path, delayed):
+    """Cancel even when the source has never allocated blocks for this ID."""
+    with _shared_host_scheduler(tmp_path) as (scheduler, peer):
+        manager = scheduler.kv_cache_manager
+        assert peer.try_acquire(4, 4) == [1, 2, 3, 4]
+        (request,) = create_requests(1, num_tokens=16, req_ids=["same"])
+        assert manager.allocate_slots(request, 16) is AllocationFailure.DEFERRED
+        assert peer.reclamation_target() == 1
+        if delayed:
+            blocks = manager.pop_blocks_for_free(request)
+        else:
+            manager.free(request)
+        assert peer.reclamation_target() == 0
+
+        (replacement,) = create_requests(1, num_tokens=16, req_ids=["same"])
+        assert manager.allocate_slots(replacement, 16) is AllocationFailure.DEFERRED
+        if delayed:
+            manager.block_pool.free_blocks(reversed(blocks))
+        # Neither the physical free nor a duplicate cancellation of the old
+        # request should drop the replacement's ticket.
+        manager.free(request)
+        manager.new_step_starts()
+        assert peer.reclamation_target() == 1
+        # A complete step without a retry expires the old recall.
+        manager.new_step_starts()
+        assert peer.reclamation_target() == 0
 
 
 @pytest.mark.parametrize(
@@ -2617,20 +2684,18 @@ def test_hisparse_dp_advertises_selected_request_demand(
             scheduler.add_request(later)
             output = scheduler.schedule()
             assert output.num_scheduled_tokens == {"later": block}
-            scheduler.update_from_output(
-                output, ModelRunnerOutput(req_ids=["later"], sampled_token_ids=[[1]])
-            )
+            scheduler.update_from_output(output, _host_model_output(output, 1))
             assert later.status == RequestStatus.RUNNING
 
         first_result = manager.allocate_slots(first, block, full_sequence_must_fit=True)
-        assert first_result is AllocationFailure.PENDING
+        assert first_result is AllocationFailure.DEFERRED
         assert peer.reclamation_target() == 10
-        assert manager.allocate_slots(later, 1) is AllocationFailure.PENDING
+        assert manager.allocate_slots(later, 1) is AllocationFailure.DEFERRED
         assert peer.reclamation_target() == expected_demand
 
         if expected_demand == 10:
-            peer.release(donor_ids[:1])
-            assert manager.allocate_slots(later, block) is AllocationFailure.PENDING
+            peer.rollback_grant(donor_ids[:1])
+            assert manager.allocate_slots(later, block) is AllocationFailure.DEFERRED
             assert peer.reclamation_target() == 9
             manager.free(first)
             assert isinstance(manager.allocate_slots(later, block), KVCacheBlocks)
@@ -2640,11 +2705,11 @@ def test_hisparse_dp_advertises_selected_request_demand(
                     later.request_id, RequestStatus.FINISHED_ABORTED
                 )
             else:
-                peer.release(donor_ids[:1])
+                peer.rollback_grant(donor_ids[:1])
                 assert isinstance(manager.allocate_slots(later, block), KVCacheBlocks)
             manager.new_step_starts()
             assert (
-                manager.allocate_slots(first, 10 * block) is AllocationFailure.PENDING
+                manager.allocate_slots(first, 10 * block) is AllocationFailure.DEFERRED
             )
             assert peer.reclamation_target() == 10 - int(running)
 
@@ -2657,7 +2722,7 @@ def test_hisparse_local_blocks_only_cancel_their_own_recall(tmp_path):
         assert peer.try_acquire(2, 2) == [1, 2]
         for request in (first, second):
             assert isinstance(manager.allocate_slots(request, 16), KVCacheBlocks)
-        assert manager.allocate_slots(waiter, 32) is AllocationFailure.PENDING
+        assert manager.allocate_slots(waiter, 32) is AllocationFailure.DEFERRED
         manager.free(first)
         assert isinstance(manager.allocate_slots(small, 16), KVCacheBlocks)
         assert peer.reclamation_target() == 2
@@ -2675,9 +2740,9 @@ def test_hisparse_host_waiter_replacement_requires_fresh_replies(tmp_path):
     with _shared_host_scheduler(tmp_path, policy="priority") as (scheduler, peer):
         manager = scheduler.kv_cache_manager
         assert peer.try_acquire(4, 4) == [1, 2, 3, 4]
-        assert manager.allocate_slots(first, 16) is AllocationFailure.PENDING
-        assert peer.claim_reclamation(0) == 0
-        assert manager.allocate_slots(second, 16) is AllocationFailure.PENDING
+        assert manager.allocate_slots(first, 16) is AllocationFailure.DEFERRED
+        assert peer.respond_to_recall(0) == 0
+        assert manager.allocate_slots(second, 16) is AllocationFailure.DEFERRED
         manager.free(first)
         assert peer.reclamation_target() == 1
         manager.new_step_starts()
@@ -2686,24 +2751,173 @@ def test_hisparse_host_waiter_replacement_requires_fresh_replies(tmp_path):
         assert not peer.has_pending_demand()
 
 
+def test_shared_host_usage_counts_only_local_leases(tmp_path):
+    from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
+
+    with _shared_host_scheduler(tmp_path) as (scheduler, peer):
+        pool = get_hisparse_coordinator(scheduler.kv_cache_manager).leased_host_pool
+        assert pool is not None
+        assert peer.try_acquire(4, 4) == [1, 2, 3, 4]
+        peer.rollback_grant([1, 4])
+        assert pool.ensure_free_blocks(2) == [1, 4]
+        held = pool.get_new_blocks(1)
+        assert pool.get_usage() == 0.5
+        assert peer.try_acquire(1, 1) is AllocationFailure.DEFERRED
+        assert scheduler.prepare_host_block_reclamation()
+        pool.free_blocks(held)
+        assert pool.get_usage() == 0.5
+        assert not pool.reset_prefix_cache()
+        scheduler.finish_host_block_reclamation()
+        assert pool.get_usage() == 0.0
+        assert pool.reset_prefix_cache()
+
+
+class _RecallExecutor:
+    """Observe peer visibility while the worker RPC is still in flight."""
+
+    def __init__(self, peer):
+        self.peer = peer
+        self.calls = []
+        self.fail_fence = False
+
+    def collective_rpc(self, method):
+        from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import (
+            fence_hisparse_host_blocks,
+        )
+
+        assert method is fence_hisparse_host_blocks
+        self.calls.append("fence")
+        assert self.peer.try_acquire(2, 2) is AllocationFailure.DEFERRED
+        if self.fail_fence:
+            raise RuntimeError("device fence failed")
+
+    def sample_tokens(self, grammar_output, *, non_block):
+        assert non_block
+        self.calls.append("sample")
+        future = Future()
+        future.set_result(ModelRunnerOutput(req_ids=[]))
+        return future
+
+
+class _RecallEngine(EngineCoreProc):
+    """Run the production queue and step loop without ZMQ or a device process."""
+
+    def __init__(self, scheduler, peer):
+        self.scheduler = scheduler
+        self.vllm_config = scheduler.vllm_config
+        self.model_executor = _RecallExecutor(peer)
+        self.collect_stats = False
+        self.aborts_queue = queue.Queue()
+        self.batch_queue_size = 3
+        self.batch_queue = deque(maxlen=self.batch_queue_size)
+        self.deferred_step = None
+        self.engines_running = False
+        self.shutdown_state = EngineShutdownState.RUNNING
+        self.process_input_queue_block = True
+        self._deferred_inputs = deque()
+        self._idle_state_callbacks = []
+        self._weight_version = "default"
+        self._configure_step_fn(scheduler.kv_cache_config)
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+@pytest.mark.parametrize("fail_fence", [False, True])
+def test_shared_host_engine_drains_before_fence(tmp_path, deferred, fail_fence):
+    with _shared_host_scheduler(tmp_path) as (scheduler, peer):
+        engine = _RecallEngine(scheduler, peer)
+        (request,) = create_requests(1, num_tokens=16)
+        scheduler.add_request(request)
+        output = scheduler.schedule()
+        assert output.total_num_scheduled_tokens == 16
+        future = Future()
+        future.set_result(_host_model_output(output, 1))
+        engine.batch_queue.appendleft((future, output, future))
+        empty = SchedulerOutput.make_empty()
+        if deferred:
+            engine.deferred_step = (empty, future)
+        else:
+            ready = Future()
+            ready.set_result(ModelRunnerOutput(req_ids=[]))
+            engine.batch_queue.appendleft((ready, empty, ready))
+        assert peer.try_acquire(2, 2) is AllocationFailure.DEFERRED
+
+        _, executed = engine.step_fn()
+        assert not executed
+        assert request.num_output_tokens == 1
+        assert len(engine.batch_queue) == 1
+        assert engine.deferred_step is None
+        calls = ["sample"] if deferred else []
+        assert engine.model_executor.calls == calls
+        assert peer.try_acquire(2, 2) is AllocationFailure.DEFERRED
+
+        engine.model_executor.fail_fence = fail_fence
+        if fail_fence:
+            with pytest.raises(RuntimeError, match="device fence failed"):
+                engine.step_fn()
+            assert peer.try_acquire(2, 2) is AllocationFailure.DEFERRED
+        else:
+            _, executed = engine.step_fn()
+            assert not executed
+            grant = peer.try_acquire(2, 2)
+            assert isinstance(grant, list) and len(grant) == 2
+            active = scheduler.kv_cache_manager.get_block_ids(request.request_id)[0]
+            assert set(grant).isdisjoint(active)
+        assert not engine.batch_queue
+        assert engine.model_executor.calls == [*calls, "fence"]
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+def test_shared_host_idle_engine_replies_on_input_timeout(tmp_path, pinned):
+    from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
+
+    with _shared_host_scheduler(tmp_path) as (scheduler, peer):
+        engine = _RecallEngine(scheduler, peer)
+        pool = get_hisparse_coordinator(scheduler.kv_cache_manager).leased_host_pool
+        assert pool is not None
+        assert pool.ensure_free_blocks(4) == [1, 2, 3, 4]
+        held = pool.get_new_blocks(4) if pinned else []
+        assert peer.try_acquire(2, 2) is AllocationFailure.DEFERRED
+
+        class OnePollQueue(queue.Queue):
+            def get(self, block=True, timeout=None):
+                assert block and timeout is not None and timeout > 0
+                try:
+                    return super().get(block=block, timeout=timeout)
+                finally:
+                    # Terminate after one real timeout, even on a negative reply.
+                    engine.shutdown_state = EngineShutdownState.REQUESTED
+
+        engine.input_queue = OnePollQueue()
+        engine._process_input_queue()
+        if pinned:
+            assert engine.model_executor.calls == []
+            assert peer.try_acquire(2, 2) is AllocationFailure.NO_HOST_BLOCKS
+            pool.free_blocks(held)
+        else:
+            assert engine.model_executor.calls == ["fence"]
+            assert set(peer.try_acquire(2, 2)) == {1, 2}
+
+
 @pytest.mark.parametrize("busy", [False, True], ids=["idle", "active-batch"])
 def test_shared_host_recall_requires_completed_device_fence(tmp_path, busy):
     """Retries before a successful fence must keep the original batch isolated."""
     with _shared_host_scheduler(tmp_path, host_blocks=4) as (scheduler, peer):
-        pool = scheduler.kv_cache_manager.leased_host_pool
+        from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
+
+        pool = get_hisparse_coordinator(scheduler.kv_cache_manager).leased_host_pool
         assert pool is not None
         if busy:
             (req,) = create_requests(1, num_tokens=16)
             scheduler.add_request(req)
-        assert pool.reserve_for_step(3) == [1, 2, 3]
-        assert peer.try_acquire(2, 2) is AllocationFailure.PENDING
+        assert pool.ensure_free_blocks(3) == [1, 2, 3]
+        assert peer.try_acquire(2, 2) is AllocationFailure.DEFERRED
         assert scheduler.prepare_host_block_reclamation()
         assert pool.get_num_free_blocks() == 1
-        assert peer.try_acquire(2, 2) is AllocationFailure.PENDING
+        assert peer.try_acquire(2, 2) is AllocationFailure.DEFERRED
         # The engine only calls finish after draining batches and a successful RPC.
         assert scheduler.prepare_host_block_reclamation()
         assert pool.get_num_free_blocks() == 1
-        assert peer.try_acquire(2, 2) is AllocationFailure.PENDING
+        assert peer.try_acquire(2, 2) is AllocationFailure.DEFERRED
         scheduler.finish_host_block_reclamation()
         assert set(peer.try_acquire(2, 2)) == {1, 2}
 
@@ -2726,10 +2940,7 @@ def test_hisparse_shared_host_pressure(tmp_path, streaming, reclaimable):
         output = scheduler.schedule()
         assert output.num_scheduled_tokens == {"s": 32}
         scheduler.update_from_output(
-            output,
-            ModelRunnerOutput(
-                req_ids=["s"], sampled_token_ids=[[7 if streaming else 1]]
-            ),
+            output, _host_model_output(output, 7 if streaming else 1)
         )
         if streaming:
             (update,) = create_requests(num_requests=1, num_tokens=1, req_ids=["s"])
@@ -2743,19 +2954,19 @@ def test_hisparse_shared_host_pressure(tmp_path, streaming, reclaimable):
         assert peer.reclamation_target() == 1
 
         if not reclaimable:
-            assert peer.claim_reclamation(0) == 0
+            assert peer.respond_to_recall(0) == 0
             assert not scheduler.schedule().num_scheduled_tokens
             assert request.status == RequestStatus.PREEMPTED
             assert request.num_computed_tokens == 0
             assert request.num_tokens == 33
             assert peer.reclamation_target() == 0
-            peer.release(held)
+            peer.rollback_grant(held)
         else:
             # Acknowledged pages stay unavailable until their fence completes.
-            assert peer.claim_reclamation(1) == 1
+            assert peer.respond_to_recall(1) == 1
             assert not scheduler.schedule().num_scheduled_tokens
             assert request.status == RequestStatus.RUNNING
-            peer.release(held[:1], reclaimed=True)
+            peer.complete_reclamation(held[:1])
 
         resumed = scheduler.schedule()
         assert resumed.num_scheduled_tokens == {"s": 1 if reclaimable else 33}

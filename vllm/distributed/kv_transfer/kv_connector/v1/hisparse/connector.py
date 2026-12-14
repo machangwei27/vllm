@@ -34,7 +34,6 @@ from vllm.logger import init_logger
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.hisparse.block_pool import LeasedHostBlockPool
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 from vllm.v1.hisparse.layout import get_hisparse_steady_state_concurrency
 from vllm.v1.hisparse.types import (
@@ -50,8 +49,20 @@ if TYPE_CHECKING:
     from vllm.v1.hisparse.coordinator import HiSparseCoordinator
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
+    from vllm.v1.worker.worker_base import WorkerBase
 
 logger = init_logger(__name__)
+
+
+def fence_hisparse_host_blocks(worker: WorkerBase) -> None:
+    """Submit draft and post-forward writes before fencing this worker's device."""
+    from vllm.distributed.kv_transfer import get_kv_transfer_group
+
+    connector = get_kv_transfer_group()
+    if not isinstance(connector, HiSparseConnector):
+        raise RuntimeError("Host reclamation requires a standalone HiSparseConnector")
+    connector.submit_pending_host_writes()
+    worker.synchronize_device()
 
 
 @dataclass
@@ -110,6 +121,10 @@ class HiSparseConnectorScheduler:
     def bind_coordinator(self, coordinator: HiSparseCoordinator) -> None:
         assert self.coordinator is None
         self.coordinator = coordinator
+
+    def shutdown(self) -> None:
+        if self.coordinator is not None:
+            self.coordinator.shutdown()
 
     def get_kv_connector_stats(self) -> HiSparseKVConnectorStats | None:
         if self.coordinator is None:
@@ -298,6 +313,10 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler.coordinator is not None
         return self.connector_scheduler.coordinator.has_pending_reclamation()
 
+    def submit_pending_host_writes(self) -> None:
+        assert self.connector_worker is not None
+        self.connector_worker.submit_pending_host_writes()
+
     def finish_forward(self) -> None:
         assert self.connector_worker is not None
         self.connector_worker.finish_forward()
@@ -387,10 +406,8 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
         )
 
     def shutdown(self) -> None:
-        if self.connector_scheduler and self.connector_scheduler.coordinator:
-            pool = self.connector_scheduler.coordinator.get_host_block_pool()
-            if isinstance(pool, LeasedHostBlockPool):
-                pool.close()
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.shutdown()
         if self.connector_worker is not None:
             self.connector_worker.shutdown()
 

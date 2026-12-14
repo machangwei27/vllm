@@ -19,7 +19,7 @@ import zmq
 
 from vllm import envs
 from vllm.config import CacheConfig, ParallelConfig, VllmConfig
-from vllm.config.kv_transfer import hisparse_node_pool_enabled
+from vllm.config.kv_transfer import get_hisparse_host_pool_budget
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.ray.ray_env import get_env_vars_to_copy
@@ -263,7 +263,8 @@ def _create_hisparse_pool_dir(
 ) -> tempfile.TemporaryDirectory[str] | None:
     """Create one private host pool session before spawning local engines."""
     transfer = vllm_config.kv_transfer_config
-    if not hisparse_node_pool_enabled(transfer):
+    budget = get_hisparse_host_pool_budget(transfer)
+    if budget is None or not budget.node_shared:
         return None
 
     parallel = vllm_config.parallel_config
@@ -272,17 +273,21 @@ def _create_hisparse_pool_dir(
         or local_engine_count != parallel.data_parallel_size
         or start_index != 0
         or parallel.nnodes != 1
-        or parallel.pipeline_parallel_size != 1
-        or parallel.prefill_context_parallel_size != 1
-        or parallel.decode_context_parallel_size != 1
-        or parallel.enable_elastic_ep
         or parallel.data_parallel_backend != "mp"
-        or parallel.distributed_executor_backend not in ("uni", "mp")
     ):
         raise ValueError(
-            "node_host_pool_gib requires one local MP launch with at least "
-            "two DP ranks and PP=PCP=DCP=1"
+            "node_host_pool_gib requires one local MP launch with at least two DP ranks"
         )
+    if (
+        parallel.pipeline_parallel_size != 1
+        or parallel.prefill_context_parallel_size != 1
+        or parallel.decode_context_parallel_size != 1
+    ):
+        raise ValueError("node_host_pool_gib requires PP=PCP=DCP=1")
+    if parallel.enable_elastic_ep:
+        raise ValueError("node_host_pool_gib does not support elastic EP")
+    if parallel.distributed_executor_backend not in ("uni", "mp"):
+        raise ValueError("node_host_pool_gib requires the uni or mp executor")
     from vllm.distributed.device_communicators.shm_broadcast import SHM_PATH
 
     return tempfile.TemporaryDirectory(prefix="vllm-hisparse-", dir=SHM_PATH)

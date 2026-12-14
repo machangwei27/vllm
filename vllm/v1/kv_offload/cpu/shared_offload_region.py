@@ -362,8 +362,8 @@ class SharedOffloadRegion:
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(path)
 
-    def retain_backing_files(self) -> None:
-        """Transfer ownership of the paths to the caller for future openers."""
+    def detach_backing_files(self) -> None:
+        """Keep paths linked until the launcher cleans up after all workers exit."""
         self._creator = False
 
     def prefault_ranges(

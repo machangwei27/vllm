@@ -4,7 +4,7 @@
 import itertools
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, overload
+from typing import Literal, Protocol, overload
 
 from vllm.distributed.kv_events import BlockStored, KVCacheEvent
 from vllm.logger import init_logger
@@ -28,10 +28,23 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.metrics.stats import PrefixCacheStats
 from vllm.v1.request import Request, RequestStatus
 
-if TYPE_CHECKING:
-    from vllm.v1.hisparse.block_pool import LeasedHostBlockPool
-
 logger = init_logger(__name__)
+
+
+class HostBlockManager(Protocol):
+    """Optional host allocator bound by the connector at initialization."""
+
+    should_replace_host_waiter: Callable[[Request, Request], bool] | None
+
+    def reserve_host_blocks(
+        self, request: Request, required: int
+    ) -> list[int] | AllocationFailure: ...
+
+    def rollback_grant(self, grant: list[int]) -> None: ...
+
+    def prepare_host_block_reclamation(self, *, idle: bool) -> bool: ...
+
+    def finish_host_block_reclamation(self) -> None: ...
 
 
 @dataclass
@@ -193,10 +206,7 @@ class KVCacheManager:
         self.block_pool = self.coordinator.block_pool
         # Called when an allocation is short; returns True only if it can now proceed.
         self.reclaim_blocks: Callable[[str, int, int], bool] | None = None
-        self.leased_host_pool: LeasedHostBlockPool | None = None
-        self.host_request_precedes: Callable[[Request, Request], bool] | None = None
-        self._host_waiter: Request | None = None
-        self._host_waiter_seen = False
+        self.host_block_manager: HostBlockManager | None = None
         self.retained_hit_group_ids = tuple(
             manager.kv_cache_group_id
             for manager in self.coordinator.single_type_managers
@@ -398,54 +408,6 @@ class KVCacheManager:
         # Per-group lookups do not detect an uncached shared prefix (boundary 0).
         return blocks, num_local, 0, min(per_group_hits) < num_local
 
-    def cancel_host_demand(self) -> None:
-        """Withdraw this replica's outstanding request for shared pages."""
-        if self._host_waiter is not None:
-            assert self.leased_host_pool is not None
-            self.leased_host_pool.clear_demand()
-            self._host_waiter = None
-
-    def _reserve_host_blocks(
-        self, request: Request, required: int
-    ) -> list[int] | AllocationFailure:
-        pool = self.leased_host_pool
-        assert pool is not None
-        waiter = self._host_waiter
-        if waiter is not None and required <= pool.get_num_free_blocks():
-            # A local hit must not cancel another request's pending recall.
-            if waiter is request:
-                self.cancel_host_demand()
-            return []
-
-        if waiter is not None and waiter is not request:
-            precedes = self.host_request_precedes
-            if precedes is None or not precedes(request, waiter):
-                return AllocationFailure.PENDING
-            # A different owner needs fresh replies even for an identical deficit.
-            self.cancel_host_demand()
-
-        grant = pool.reserve_for_step(required)
-        if grant is AllocationFailure.PENDING:
-            self._host_waiter = request
-            self._host_waiter_seen = True
-        else:
-            self._host_waiter = None
-        return grant
-
-    def _reclaim_device_blocks(
-        self, request_id: str, deficit: int, available: int, grant: list[int] | None
-    ) -> bool:
-        """Return unused host leases if device reclamation fails or raises."""
-        assert self.reclaim_blocks is not None
-        reclaimed = False
-        try:
-            reclaimed = self.reclaim_blocks(request_id, deficit, available)
-            return reclaimed
-        finally:
-            if grant and not reclaimed:
-                assert self.leased_host_pool is not None
-                self.leased_host_pool.cancel_unused_grant(grant)
-
     def allocate_slots(
         self,
         request: Request,
@@ -544,8 +506,8 @@ class KVCacheManager:
 
         Returns:
             Newly allocated blocks, or None on device allocation failure.
-            Shared host pools also distinguish a pending recall from a confirmed
-            shortage so the scheduler can defer preemption.
+            A shared host pool returns DEFERRED while another request owns the
+            recall or peers may still respond, and NO_HOST_BLOCKS on shortage.
 
         """
         # A step may need no slots of its own while still adopting computed
@@ -605,7 +567,7 @@ class KVCacheManager:
             # First check whether the full request sequence fits.
             full_num_tokens = min(request.num_tokens, self.max_model_len)
 
-            full_gpu, full_host_blocks = self.coordinator.get_block_requirements(
+            full = self.coordinator.get_block_requirements(
                 request_id=request.request_id,
                 num_tokens=full_num_tokens,
                 new_computed_blocks=new_computed_block_list,
@@ -616,7 +578,8 @@ class KVCacheManager:
                 apply_admission_cap=True,
                 prefill_end=prefill_end,
             )
-            required_blocks = full_gpu + watermark_blocks
+            full_host_blocks = full.host_blocks
+            required_blocks = full.device_blocks + watermark_blocks
             full_sequence_shortfall = (
                 required_blocks - self.block_pool.get_num_free_blocks()
             )
@@ -643,7 +606,7 @@ class KVCacheManager:
             num_prompt_tokens=request.num_prompt_tokens,
         )
 
-        gpu_blocks, host_blocks = self.coordinator.get_block_requirements(
+        step = self.coordinator.get_block_requirements(
             request_id=request.request_id,
             num_tokens=num_tokens_need_slot,
             new_computed_blocks=new_computed_block_list,
@@ -658,7 +621,7 @@ class KVCacheManager:
         # Keep `reserved_blocks` free for other in-flight sequences, and an
         # additional watermark of headroom for waiting/preempted admissions.
         available_blocks = self.block_pool.get_num_free_blocks() - reserved_blocks
-        required_blocks = gpu_blocks + watermark_blocks
+        required_blocks = step.device_blocks + watermark_blocks
         deficit = required_blocks - available_blocks
         if full_sequence_shortfall > 0:
             deficit = max(deficit, full_sequence_shortfall)
@@ -667,17 +630,29 @@ class KVCacheManager:
             self.reclaim_blocks is None or any(new_computed_block_list)
         ):
             return None
+        host = self.host_block_manager
         grant = None
-        if self.leased_host_pool is not None:
-            grant = self._reserve_host_blocks(
-                request, max(full_host_blocks, host_blocks)
+        if host is not None:
+            grant = host.reserve_host_blocks(
+                request, max(full_host_blocks, step.host_blocks)
             )
             if isinstance(grant, AllocationFailure):
                 return grant
-        if deficit > 0 and not self._reclaim_device_blocks(
-            request.request_id, deficit, available_blocks - watermark_blocks, grant
-        ):
-            return None
+        if deficit > 0:
+            assert self.reclaim_blocks is not None
+            # Only fresh leases can be returned here. After allocation starts,
+            # even a failed step may already have touched cache entries.
+            reclaimed = False
+            try:
+                reclaimed = self.reclaim_blocks(
+                    request.request_id, deficit, available_blocks - watermark_blocks
+                )
+            finally:
+                if grant and not reclaimed:
+                    assert host is not None
+                    host.rollback_grant(grant)
+            if not reclaimed:
+                return None
 
         if (
             new_computed_block_list is not self.empty_kv_cache_blocks.blocks
@@ -728,8 +703,6 @@ class KVCacheManager:
             request: The request to free the blocks.
 
         """
-        if self._host_waiter is request:
-            self.cancel_host_demand()
         self.coordinator.free(request)
 
     def remove_skipped_blocks(
@@ -764,8 +737,6 @@ class KVCacheManager:
             The request's blocks in allocation order.
 
         """
-        if self._host_waiter is request:
-            self.cancel_host_demand()
         return self.coordinator.pop_blocks_for_free(request)
 
     def evict_blocks(self, block_ids: set[int]) -> None:
@@ -1017,9 +988,4 @@ class KVCacheManager:
 
     def new_step_starts(self) -> None:
         """Notify the coordinator that a new step is starting."""
-        if self._host_waiter is not None:
-            # Other scheduling gates may have skipped this request for a full step.
-            if not self._host_waiter_seen:
-                self.cancel_host_demand()
-            self._host_waiter_seen = False
         self.coordinator.new_step_starts()

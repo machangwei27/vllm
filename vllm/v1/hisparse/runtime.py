@@ -271,7 +271,7 @@ class HiSparseHostPool:
         ]
         assert config.hisparse_host_num_blocks is not None
         assert config.hisparse_host_block_stride is not None
-        if config.hisparse_dp_pool is None:
+        if config.hisparse_host_pool_session is None:
             return allocate_hisparse_host_pools(
                 self.vllm_config,
                 tensor_sizes,
@@ -288,7 +288,7 @@ class HiSparseHostPool:
             )
         region = open_hisparse_dp_host_region(config)
         pinned = _pin_hisparse_host_region(
-            region, tensor_sizes, config.hisparse_host_num_blocks, node_shared=True
+            region, tensor_sizes, config.hisparse_host_num_blocks
         )
         return pinned, region
 
@@ -379,10 +379,10 @@ def _host_layout_signature(config: KVCacheConfig) -> str:
 
 def open_hisparse_dp_host_region(config: KVCacheConfig) -> SharedOffloadRegion:
     """Open the launch-owned backing, publishing its layout after pre-fault."""
-    assert config.hisparse_dp_pool is not None
+    assert config.hisparse_host_pool_session is not None
     assert config.hisparse_host_num_blocks is not None
     assert config.hisparse_host_block_stride is not None
-    directory = Path(config.hisparse_dp_pool.directory)
+    directory = Path(config.hisparse_host_pool_session.directory)
     path = directory / "host-kv.mmap"
     layout = _host_layout_signature(config)
     size = config.hisparse_host_num_blocks * config.hisparse_host_block_stride
@@ -410,7 +410,7 @@ def open_hisparse_dp_host_region(config: KVCacheConfig) -> SharedOffloadRegion:
                 region.prefault(0, size)
                 manifest.write(layout)
                 manifest.flush()
-            region.retain_backing_files()
+            region.detach_backing_files()
         except BaseException:
             region.cleanup()
             raise
@@ -421,15 +421,9 @@ def _pin_hisparse_host_region(
     region: SharedOffloadRegion,
     tensor_sizes: list[int],
     num_blocks: int,
-    *,
-    node_shared: bool = False,
 ) -> list[torch.Tensor]:
     pinned: list[torch.Tensor] = []
     try:
-        if node_shared and get_hisparse_backend().pin_node_host_tensor(
-            region.base_tensor
-        ):
-            return [region.base_tensor]
         for start, end in host_registration_ranges(
             tensor_sizes, num_blocks, region.total_size_bytes
         ):
@@ -451,7 +445,11 @@ def release_pinned_state(
     pinned_host_pools: list[torch.Tensor],
     shared_host_region: SharedOffloadRegion | None = None,
 ) -> None:
-    """Synchronize and release registered host KV pools."""
+    """Synchronize and release registered host KV pools.
+
+    Failed teardown keeps pending registrations alive until process exit.
+    Only an explicit call with the same list retries the remaining unpins.
+    """
     if pinned_host_pools or shared_host_region is not None:
         backend = get_hisparse_backend()
         release_start = time.perf_counter()

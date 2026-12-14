@@ -3,7 +3,7 @@
 import enum
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
 
@@ -33,6 +33,19 @@ class PauseState(enum.IntEnum):
     UNPAUSED = 0
     PAUSED_NEW = 1
     PAUSED_ALL = 2
+
+
+@runtime_checkable
+class SupportsHostBlockReclamation(Protocol):
+    """Schedulers serving a shared host pool must support both phases."""
+
+    def prepare_host_block_reclamation(self) -> bool:
+        """Isolate free host pages and return whether a device fence is needed."""
+        ...
+
+    def finish_host_block_reclamation(self) -> None:
+        """Release isolated pages after the engine has fenced all workers."""
+        ...
 
 
 class SchedulerInterface(ABC):
@@ -247,14 +260,6 @@ class SchedulerInterface(ABC):
     @abstractmethod
     def get_request_counts(self) -> tuple[int, int]:
         """Returns (num_running_reqs, num_waiting_reqs)."""
-        raise NotImplementedError
-
-    def prepare_host_block_reclamation(self) -> bool:
-        """Isolate free host pages and return whether a device fence is needed."""
-        return False
-
-    def finish_host_block_reclamation(self) -> None:
-        """Release isolated pages after the engine has fenced all workers."""
         raise NotImplementedError
 
     def get_kv_cache_usage(self) -> float:

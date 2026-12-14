@@ -74,7 +74,11 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_kv_cache_block_sizes,
     update_kv_cache_capacity,
 )
-from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
+from vllm.v1.core.sched.interface import (
+    PauseState,
+    SchedulerInterface,
+    SupportsHostBlockReclamation,
+)
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
@@ -121,6 +125,9 @@ from vllm.v1.structured_output import StructuredOutputManager
 from vllm.version import __version__ as VLLM_VERSION
 
 logger = init_logger(__name__)
+
+# Bound idle response latency. Preemption depends only on allocator replies.
+_HOST_POOL_POLL_INTERVAL_S = 0.1
 
 
 HANDSHAKE_TIMEOUT_MINS = 5
@@ -265,14 +272,7 @@ class EngineCore:
                 num_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
             )
 
-        self.step_fn = (
-            self.step if self.batch_queue is None else self.step_with_batch_queue
-        )
-        if kv_cache_config.hisparse_dp_pool is not None:
-            # Idle ranks must service peer recalls. The interval never decides
-            # whether to preempt a request.
-            self._idle_input_timeout = 0.1
-            self.step_fn = self._step_with_host_pressure
+        self._configure_step_fn(kv_cache_config)
         scheduler_config = vllm_config.scheduler_config
         self.async_scheduling = scheduler_config.async_scheduling
         self.prefill_schedule_interval = scheduler_config.prefill_schedule_interval
@@ -291,6 +291,17 @@ class EngineCore:
         # Enable environment variable cache (e.g. assume no more
         # environment variable overrides after this point)
         enable_envs_cache()
+
+    def _configure_step_fn(self, kv_cache_config: KVCacheConfig) -> None:
+        self.step_fn = (
+            self.step if self.batch_queue is None else self.step_with_batch_queue
+        )
+        if kv_cache_config.hisparse_host_pool_session is not None:
+            if not isinstance(self.scheduler, SupportsHostBlockReclamation):
+                raise TypeError("Scheduler must support shared host block reclamation")
+            self._host_reclaimer = self.scheduler
+            self._idle_input_timeout = _HOST_POOL_POLL_INTERVAL_S
+            self.step_fn = self._step_with_host_pressure
 
     @instrument(span_name="Prepare model")
     def _initialize_kv_caches(self, vllm_config: VllmConfig) -> KVCacheConfig:
@@ -751,30 +762,37 @@ class EngineCore:
                 self.scheduler.update_draft_token_ids(draft_token_ids)
 
     def _finish_host_block_reclamation(self) -> None:
+        from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import (
+            fence_hisparse_host_blocks,
+        )
+
         assert not self.batch_queue and self.deferred_step is None
-        self.model_executor.collective_rpc("fence_hisparse_host_blocks")
-        self.scheduler.finish_host_block_reclamation()
+        self.model_executor.collective_rpc(fence_hisparse_host_blocks)
+        self._host_reclaimer.finish_host_block_reclamation()
 
     def _step_with_host_pressure(
         self,
     ) -> tuple[dict[int, EngineCoreOutputs] | None, bool]:
-        drain = self.scheduler.prepare_host_block_reclamation()
+        drain = self._host_reclaimer.prepare_host_block_reclamation()
         if drain and not self.batch_queue and self.deferred_step is None:
             self._finish_host_block_reclamation()
             drain = False
         if self.batch_queue is None:
             return self.step()
         # Returning model_executed=False still drives the matching MoE dummy pass.
-        result = self.step_with_batch_queue(drain=drain)
+        result = self.step_with_batch_queue(allow_scheduling=not drain)
         if drain and not self.batch_queue and self.deferred_step is None:
             # Finish the recall before idle callbacks can reset the prefix cache.
             self._finish_host_block_reclamation()
         return result
 
     def step_with_batch_queue(
-        self, *, drain: bool = False
+        self, *, allow_scheduling: bool = True
     ) -> tuple[dict[int, EngineCoreOutputs] | None, bool]:
         """Schedule and execute batches with the batch queue.
+
+        With allow_scheduling=False, consume one queued result and submit any
+        deferred sampling it unblocks. No new batch is scheduled.
         Note that if nothing to output in this step, None is returned.
 
         The execution flow is as follows:
@@ -797,7 +815,11 @@ class EngineCore:
 
         model_executed = False
         # Workers need a deferred step's sample_tokens() before the next step.
-        if not drain and self.deferred_step is None and self.scheduler.has_requests():
+        if (
+            allow_scheduling
+            and self.deferred_step is None
+            and self.scheduler.has_requests()
+        ):
             scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
             with self.log_error_detail(scheduler_output):
                 exec_future = self.model_executor.execute_model(
@@ -1758,11 +1780,11 @@ class EngineCoreProc(EngineCore):
 
             parallel_config.data_parallel_index = dp_rank
             if hisparse_pool_dir is not None:
-                from vllm.config.kv_transfer import HiSparseDPConfig
+                from vllm.config.kv_transfer import HiSparseHostPoolSession
 
                 transfer = vllm_config.kv_transfer_config
                 assert transfer is not None
-                transfer._hisparse_dp_session = HiSparseDPConfig(
+                transfer._hisparse_host_pool_session = HiSparseHostPoolSession(
                     hisparse_pool_dir, dp_rank, parallel_config.data_parallel_size
                 )
             if data_parallel and vllm_config.model_config.is_moe:
@@ -1892,7 +1914,7 @@ class EngineCoreProc(EngineCore):
                 self._handle_client_request(*req)
             except queue.Empty:
                 if block and self._idle_input_timeout is not None:
-                    if self.scheduler.prepare_host_block_reclamation():
+                    if self._host_reclaimer.prepare_host_block_reclamation():
                         self._finish_host_block_reclamation()
                     continue
                 break

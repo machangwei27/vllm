@@ -8,7 +8,7 @@ from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.kv_cache_interface import AllocationFailure
 
 if TYPE_CHECKING:
-    from vllm.config.kv_transfer import HiSparseDPConfig
+    from vllm.config.kv_transfer import HiSparseHostPoolSession
 
 
 class SharedEventQueueBlockPool(BlockPool):
@@ -34,17 +34,27 @@ class SharedEventQueueBlockPool(BlockPool):
 
 
 class LeasedHostBlockPool(SharedEventQueueBlockPool):
-    """Keep local APC entries only for IDs leased from the node allocator."""
+    """Keep local APC entries only for IDs leased from the node allocator.
+
+    len(self.blocks) covers all node IDs. For BlockPool usage and prefix reset,
+    num_gpu_blocks counts only local leases (including isolated pages) plus
+    the null block. Leased IDs need not be contiguous.
+    """
 
     # Amortize file locking over successive decode steps.
     _LEASE_BATCH_SIZE = 16
 
-    def __init__(self, *args, dp_pool: "HiSparseDPConfig", **kwargs) -> None:
+    def __init__(
+        self, *args, host_pool_session: "HiSparseHostPoolSession", **kwargs
+    ) -> None:
         from vllm.v1.hisparse.shared_host_pool import SharedHostBlockAllocator
 
         super().__init__(*args, **kwargs)
         self.allocator = SharedHostBlockAllocator(
-            dp_pool.directory, dp_pool.rank, dp_pool.world_size, self.num_gpu_blocks
+            host_pool_session.directory,
+            host_pool_session.rank,
+            host_pool_session.world_size,
+            self.num_gpu_blocks,
         )
         # The dense descriptor table spans the node. Only leased pages enter
         # the free queue or count towards this replica's usage.
@@ -52,7 +62,7 @@ class LeasedHostBlockPool(SharedEventQueueBlockPool):
         self.num_gpu_blocks = 1  # null page
         self._retired: list[int] = []
 
-    def reserve_for_step(self, required: int) -> list[int] | AllocationFailure:
+    def ensure_free_blocks(self, required: int) -> list[int] | AllocationFailure:
         """Lease the missing pages and return only the IDs needed for rollback."""
         if required < 0:
             raise ValueError("Host page counts must be non-negative")
@@ -70,15 +80,12 @@ class LeasedHostBlockPool(SharedEventQueueBlockPool):
             self.num_gpu_blocks += len(grant)
         return grant
 
-    def cancel_unused_grant(self, grant: list[int]) -> None:
+    def rollback_grant(self, grant: list[int]) -> None:
         """Roll back fresh pages when the device admission gate refuses the step."""
         for i in grant:
             self.free_block_queue.remove(self.blocks[i])
-        self.allocator.release(grant)
+        self.allocator.rollback_grant(grant)
         self.num_gpu_blocks -= len(grant)
-
-    def reclamation_target(self) -> int:
-        return self.allocator.reclamation_target()
 
     def retire_free_blocks(self, *, keep_free: int = 0) -> bool:
         """Isolate a single batch until the engine completes its device fence."""
@@ -89,7 +96,7 @@ class LeasedHostBlockPool(SharedEventQueueBlockPool):
         if not self.allocator.has_pending_demand():
             return False
         available = max(0, self.get_num_free_blocks() - keep_free)
-        count = self.allocator.claim_reclamation(available)
+        count = self.allocator.respond_to_recall(available)
         if not count:
             return False
         blocks = self.free_block_queue.popleft_n(count)
@@ -106,7 +113,7 @@ class LeasedHostBlockPool(SharedEventQueueBlockPool):
         """Publish the isolated batch to peers after the device fence succeeds."""
         if not self._retired:
             raise RuntimeError("No retired host blocks to release")
-        self.allocator.release(self._retired, reclaimed=True)
+        self.allocator.complete_reclamation(self._retired)
         self.num_gpu_blocks -= len(self._retired)
         self._retired = []
 

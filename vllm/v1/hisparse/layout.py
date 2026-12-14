@@ -5,9 +5,9 @@ from dataclasses import dataclass, replace
 
 from vllm.config import VllmConfig
 from vllm.config.kv_transfer import (
-    HiSparseDPConfig,
+    HiSparseHostPoolSession,
+    get_hisparse_host_pool_budget,
     hisparse_host_pool_gib,
-    hisparse_node_pool_enabled,
 )
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
@@ -56,7 +56,7 @@ class HiSparseLayout:
     host_num_blocks: int
     host_block_stride: int
     shared_host_pool: bool
-    dp_pool: HiSparseDPConfig | None
+    host_pool_session: HiSparseHostPoolSession | None
 
 
 def _is_sparse_spec(spec: KVCacheSpec) -> bool:
@@ -156,7 +156,7 @@ def _lay_out_hisparse_groups(
 def get_hisparse_host_pool_bytes(vllm_config: VllmConfig) -> int:
     host_pool_gib = hisparse_host_pool_gib(vllm_config.kv_transfer_config)
     if host_pool_gib is None:
-        raise ValueError("HiSparse requires HiSparseConnector with host_pool_gib")
+        raise ValueError("Set host_pool_gib or node_host_pool_gib on HiSparseConnector")
     return int(host_pool_gib * 2**30)
 
 
@@ -352,12 +352,13 @@ def create_hisparse_layout(
         if not isinstance(spec, MLAAttentionSpec)
     ]
     transfer = getattr(vllm_config, "kv_transfer_config", None)
-    dp_pool = None
+    host_pool_session = None
     page_bytes = source_group.page_size_bytes
-    if hisparse_node_pool_enabled(transfer):
+    budget = get_hisparse_host_pool_budget(transfer)
+    if budget is not None and budget.node_shared:
         assert transfer is not None
-        dp_pool = transfer._hisparse_dp_session
-        if dp_pool is None:
+        host_pool_session = transfer._hisparse_host_pool_session
+        if host_pool_session is None:
             raise ValueError(
                 "node_host_pool_gib requires one local multiprocess DP launch"
             )
@@ -368,7 +369,7 @@ def create_hisparse_layout(
         from vllm.v1.core.kv_cache_planning import _get_kv_cache_bytes_per_block
 
         page_bytes = _get_kv_cache_bytes_per_block([source_group], KVCacheLayout.LBNHC)
-    node_pool = dp_pool is not None
+    node_pool = host_pool_session is not None
     shared_host_pool = node_pool or (
         not gqa_source_specs and use_shared_hisparse_host_pool(vllm_config)
     )
@@ -417,7 +418,7 @@ def create_hisparse_layout(
         host_num_blocks=host_num_blocks,
         host_block_stride=host_block_stride,
         shared_host_pool=shared_host_pool,
-        dp_pool=dp_pool,
+        host_pool_session=host_pool_session,
     )
 
 
@@ -522,7 +523,7 @@ def get_hisparse_kv_cache_config(
         hisparse_host_num_blocks=hisparse_layout.host_num_blocks,
         hisparse_host_block_stride=hisparse_layout.host_block_stride,
         hisparse_shared_host_pool=hisparse_layout.shared_host_pool,
-        hisparse_dp_pool=hisparse_layout.dp_pool,
+        hisparse_host_pool_session=hisparse_layout.host_pool_session,
         prefix_cache_retention_interval=(
             vllm_config.cache_config.prefix_cache_retention_interval
         ),

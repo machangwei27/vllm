@@ -162,17 +162,6 @@ class WorkerBase:
             self.synchronize_device()
             get_kv_transfer_group().on_kv_cache_ready()
 
-    def fence_hisparse_host_blocks(self) -> None:
-        from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import (
-            HiSparseConnector,
-        )
-
-        connector = get_kv_transfer_group()
-        assert isinstance(connector, HiSparseConnector)
-        assert connector.connector_worker is not None
-        connector.connector_worker.submit_pending_host_writes()
-        self.synchronize_device()
-
     def synchronize_device(self) -> None:
         """Block until in-flight device work completes; backends outside
         `torch.accelerator` must override with their own wait."""

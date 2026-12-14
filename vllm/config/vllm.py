@@ -2336,8 +2336,9 @@ class VllmConfig:
         ):
             raise ValueError(
                 "HiSparse requires a KV transfer config with HiSparseConnector "
-                "and host_pool_gib; to combine it with another connector, nest "
-                "both in MultiConnector instead of using --kv-offloading-size."
+                "and host_pool_gib or node_host_pool_gib. For MultiConnector, "
+                "use host_pool_gib. Node sharing requires a standalone "
+                "HiSparseConnector."
             )
         if (
             self.speculative_config is not None

@@ -840,10 +840,7 @@ def test_hisparse_rejects_full_cudagraph_mode(monkeypatch):
     ],
 )
 def test_hisparse_node_pool_budget(extra, expected):
-    from vllm.config.kv_transfer import (
-        hisparse_host_pool_gib,
-        hisparse_node_pool_enabled,
-    )
+    from vllm.config.kv_transfer import get_hisparse_host_pool_budget
 
     transfer = KVTransferConfig(
         kv_connector="HiSparseConnector",
@@ -852,20 +849,38 @@ def test_hisparse_node_pool_budget(extra, expected):
     )
     if expected is None:
         with pytest.raises(ValueError):
-            hisparse_host_pool_gib(transfer)
+            get_hisparse_host_pool_budget(transfer)
     else:
-        assert (
-            hisparse_node_pool_enabled(transfer),
-            hisparse_host_pool_gib(transfer),
-        ) == expected
+        budget = get_hisparse_host_pool_budget(transfer)
+        assert budget is not None
+        assert (budget.node_shared, budget.gib) == expected
+
+
+def test_hisparse_node_pool_rejects_multi_connector():
+    from vllm.config.kv_transfer import get_hisparse_host_pool_budget
+
+    transfer = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "connectors": [
+                {
+                    "kv_connector": "HiSparseConnector",
+                    "kv_connector_extra_config": {"node_host_pool_gib": 1},
+                }
+            ]
+        },
+    )
+    with pytest.raises(ValueError, match="standalone HiSparseConnector"):
+        get_hisparse_host_pool_budget(transfer)
 
 
 @pytest.mark.parametrize("rank, world_size", [(-1, 2), (2, 2), (0, 1)])
-def test_hisparse_dp_pool_invalid_rank(tmp_path, rank, world_size):
-    from vllm.config.kv_transfer import HiSparseDPConfig
+def test_hisparse_host_pool_session_invalid_rank(tmp_path, rank, world_size):
+    from vllm.config.kv_transfer import HiSparseHostPoolSession
 
     with pytest.raises(ValueError, match="DP host pool"):
-        HiSparseDPConfig(str(tmp_path), rank, world_size)
+        HiSparseHostPoolSession(str(tmp_path), rank, world_size)
 
 
 def test_hisparse_rejects_disabled_hybrid_kv_cache_manager(monkeypatch):

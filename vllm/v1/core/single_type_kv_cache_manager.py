@@ -37,7 +37,7 @@ from vllm.v1.request import Request
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-    from vllm.config.kv_transfer import HiSparseDPConfig
+    from vllm.config.kv_transfer import HiSparseHostPoolSession
     from vllm.v1.hisparse.coordinator import HiSparseCoordinator
 
 
@@ -55,6 +55,9 @@ class SingleTypeKVCacheManager(ABC):
     # Whether the worker computes a per-token slot mapping for the group. Groups
     # that address their pages themselves (raw storage, ring buffers) take none.
     uses_slot_mapping: ClassVar[bool] = True
+
+    # Shared host demand is accounted separately from the device block budget.
+    uses_shared_host_pool: bool = False
 
     block_table_token_alignment: ClassVar[int | None] = 128
 
@@ -738,8 +741,8 @@ class SingleTypeKVCacheManager(ABC):
         # Free blocks in reverse order so that the tail blocks are freed first.
         self.block_pool.free_blocks(reversed(self.pop_blocks_for_free(request_id)))
 
-    def cache_blocks_on_free(self, request: Request) -> None:
-        """Cache blocks that are only retained once the request is freed."""
+    def prepare_to_free(self, request: Request) -> None:
+        """Run request-specific work before immediate or deferred release."""
         return None
 
     @classmethod
@@ -2066,7 +2069,7 @@ class MambaManager(SingleTypeKVCacheManager):
         `reachable_boundaries` are proven reuse points (the replay boundary and
         any cross-request shared-prefix junction, Marconi-style APC); their
         boundary state is always kept so sparse retention does not defeat reuse.
-        Decode states are handled by `cache_blocks_on_free` instead.
+        Decode states are handled by `prepare_to_free` instead.
         """
         if retention_interval is None or alignment_tokens is None:
             # Dense caching or no alignment constraint imposed.
@@ -2132,7 +2135,7 @@ class MambaManager(SingleTypeKVCacheManager):
             )
             if resume_idx is not None:
                 # Hold the latest decode-crossed boundary state until the next
-                # boundary is crossed; `cache_blocks_on_free` caches it.
+                # boundary is crossed; `prepare_to_free` caches it.
                 processed_computed_tokens = resume_idx * self.block_size + 1
         super().remove_skipped_blocks(
             request_id, processed_computed_tokens, num_prompt_tokens
@@ -2549,7 +2552,7 @@ class MambaManager(SingleTypeKVCacheManager):
             return None
         return idx
 
-    def cache_blocks_on_free(self, request: Request) -> None:
+    def prepare_to_free(self, request: Request) -> None:
         """Cache the held latest decode-crossed boundary state, so a follow-up
         turn resumes there."""
         if not self.keep_decode_resume_state:
@@ -2847,14 +2850,17 @@ class HiSparseSourceManager(FullAttentionManager):
         return []
 
     def bind_host_pool(
-        self, num_blocks: int, dp_pool: "HiSparseDPConfig | None" = None
+        self,
+        num_blocks: int,
+        host_pool_session: "HiSparseHostPoolSession | None" = None,
     ) -> None:
         """Replace the device pool this group was built with by a host one."""
+        self.uses_shared_host_pool = host_pool_session is not None
         device_pool = self.block_pool
         pool = (
             SharedEventQueueBlockPool
-            if dp_pool is None
-            else partial(LeasedHostBlockPool, dp_pool=dp_pool)
+            if host_pool_session is None
+            else partial(LeasedHostBlockPool, host_pool_session=host_pool_session)
         )
         self.block_pool = pool(
             num_gpu_blocks=num_blocks,
@@ -2909,7 +2915,7 @@ class HiSparseSourceManager(FullAttentionManager):
             num_tokens_main_model,
         )
         required += import_reservation
-        if isinstance(self.block_pool, LeasedHostBlockPool):
+        if self.uses_shared_host_pool:
             # The coordinator counts this demand separately from device blocks.
             return required
         # Host blocks come from a private pool, so they never count against
@@ -2989,6 +2995,16 @@ class HiSparseSourceManager(FullAttentionManager):
             retention_interval=retention_interval,
             replay_boundaries=replay_boundaries,
         )
+
+    def prepare_to_free(self, request: Request) -> None:
+        if self.uses_shared_host_pool:
+            assert self.coordinator is not None
+            self.coordinator.cancel_host_demand(request)
+
+    def new_step_starts(self) -> None:
+        if self.uses_shared_host_pool:
+            assert self.coordinator is not None
+            self.coordinator.new_step_starts()
 
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
         assert self.coordinator is not None

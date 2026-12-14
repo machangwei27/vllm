@@ -420,7 +420,7 @@ class HiSparseConnectorWorker:
         if not num_tokens:
             # Without a forward, no TP collective keeps rank 0 from recording
             # a shared event again before every rank has issued its wait.
-            self._barrier_host_readers()
+            self._barrier_tp_host_readers()
         self._release_completed_dma_descriptors()
         self._dma_submitted = False
         mirrors = _flatten_row_mirrors(metadata.row_mirrors, request_ids)
@@ -531,9 +531,9 @@ class HiSparseConnectorWorker:
                 self.host_num_blocks,
                 host_block_copies,
             )
-        self._barrier_host_readers()
+        self._barrier_tp_host_readers()
 
-    def _barrier_host_readers(self) -> None:
+    def _barrier_tp_host_readers(self) -> None:
         if self.shared_host_region is not None:
             group = get_tp_group()
             if group.world_size != 1:
@@ -966,11 +966,11 @@ class HiSparseConnectorWorker:
         finished requests' blocks they read and write.
         """
         if self._draft_mirror_pending:
-            self._draft_mirror_pending = False
             self._enqueue_row_dma(self._draft_layers)
-        transfers = self._post_forward_transfers
-        self._post_forward_transfers = []
-        self._submit_transfers(transfers)
+            self._draft_mirror_pending = False
+        if self._post_forward_transfers:
+            self._submit_transfers(self._post_forward_transfers)
+            self._post_forward_transfers = []
 
     def take_completed_host_copies(self) -> list[int]:
         """Drain host copies this worker has enqueued for this step."""

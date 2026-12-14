@@ -398,11 +398,11 @@ class Scheduler(SchedulerInterface):
         if self.connector is not None:
             self.connector.bind_kv_cache_manager(self.kv_cache_manager)
 
-        if kv_cache_config.hisparse_dp_pool is not None:
-            from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
-
-            self._hisparse = get_hisparse_coordinator(self.kv_cache_manager)
-            self.kv_cache_manager.host_request_precedes = self._host_request_precedes
+        if kv_cache_config.hisparse_host_pool_session is not None:
+            host = self.kv_cache_manager.host_block_manager
+            if host is None:
+                raise ValueError("Shared host pool requires a bound host block manager")
+            host.should_replace_host_waiter = self._should_replace_host_waiter
 
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
         self._pending_encoder_input_ids: dict[str, set[int]] = {}
@@ -911,7 +911,7 @@ class Scheduler(SchedulerInterface):
 
                     if (
                         isinstance(new_blocks, KVCacheBlocks)
-                        or new_blocks is AllocationFailure.PENDING
+                        or new_blocks is AllocationFailure.DEFERRED
                     ):
                         break
 
@@ -977,7 +977,7 @@ class Scheduler(SchedulerInterface):
                         # No more request to preempt. Cannot schedule this request.
                         break
 
-            if new_blocks is AllocationFailure.PENDING:
+            if new_blocks is AllocationFailure.DEFERRED:
                 req_index += 1
                 continue
             if not isinstance(new_blocks, KVCacheBlocks):
@@ -1837,11 +1837,13 @@ class Scheduler(SchedulerInterface):
             return None
         return new_block_ids_to_zero or None
 
-    def _host_request_precedes(self, request: Request, waiter: Request) -> bool:
+    def _should_replace_host_waiter(self, request: Request, waiter: Request) -> bool:
         """Choose the one request that can ask other DP ranks for host pages."""
         running = request.status == RequestStatus.RUNNING
         if running != (waiter.status == RequestStatus.RUNNING):
             return running
+        # FCFS keeps the current waiter. Request.__lt__ breaks priority ties
+        # by arrival time and request ID.
         return self.policy == SchedulingPolicy.PRIORITY and request < waiter
 
     def _handle_waiting_allocation_failure(
@@ -1854,15 +1856,16 @@ class Scheduler(SchedulerInterface):
         if failure is not None:
             # Ready for compute, so this counts towards capacity pressure.
             self.deferred_waiting.discard(request)
-        if failure is AllocationFailure.NO_HOST_BLOCKS and self._can_preempt_session(
-            request
+        if (
+            failure is AllocationFailure.NO_HOST_BLOCKS
+            and self._can_preempt_resumed_session(request)
         ):
             request_queue.pop_request()
             self._preempt_request(request, timestamp, drop_stale_output=True)
         elif request.has_encoder_inputs:
             self.encoder_cache_manager.free(request)
 
-    def _can_preempt_session(self, request: Request) -> bool:
+    def _can_preempt_resumed_session(self, request: Request) -> bool:
         # Resumed sessions can pin each other's last page. Once peer recall
         # stalls, replay a session from its token history to release its KV.
         return (
@@ -1884,8 +1887,9 @@ class Scheduler(SchedulerInterface):
         tokens out of order, and for connectors with a pending KV hand-off,
         which the preemption's block free would leave without valid KV.
         """
-        assert request.status == RequestStatus.RUNNING or self._can_preempt_session(
-            request
+        assert (
+            request.status == RequestStatus.RUNNING
+            or self._can_preempt_resumed_session(request)
         )
         if self.aux_output_connector is not None:
             self.aux_output_connector.request_finished(request)
@@ -2375,18 +2379,15 @@ class Scheduler(SchedulerInterface):
         return GrammarOutput(structured_output_request_ids, bitmask)
 
     def prepare_host_block_reclamation(self) -> bool:
-        pool = self.kv_cache_manager.leased_host_pool
-        if pool is None:
-            return False
-        if not self.has_requests():
-            self.kv_cache_manager.cancel_host_demand()
-        return pool.retire_free_blocks(keep_free=self._hisparse.reserved_import_pages)
+        host = self.kv_cache_manager.host_block_manager
+        assert host is not None
+        return host.prepare_host_block_reclamation(idle=not self.has_requests())
 
     def finish_host_block_reclamation(self) -> None:
-        pool = self.kv_cache_manager.leased_host_pool
-        assert pool is not None
+        host = self.kv_cache_manager.host_block_manager
+        assert host is not None
         self._publish_kv_events()
-        pool.release_retired_blocks()
+        host.finish_host_block_reclamation()
 
     def _publish_kv_events(self) -> None:
         """Publish both step events and evictions from idle host recalls."""

@@ -31,13 +31,6 @@ class HiSparseBackend:
         """Whether the backend can map node-shared pages for this TP group."""
         return False
 
-    def pin_node_host_tensor(self, tensor: torch.Tensor) -> bool:
-        """Return True if the backend registered the entire shared host mapping.
-
-        Otherwise the runtime registers block-aligned ranges via pin_tensor.
-        """
-        return False
-
     def unpin_tensor(self, tensor: torch.Tensor) -> None:
         raise NotImplementedError
 
