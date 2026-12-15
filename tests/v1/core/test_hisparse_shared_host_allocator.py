@@ -2,14 +2,26 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import multiprocessing
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 
 import pytest
 
 from vllm.v1.hisparse.shared_host_pool import SharedHostBlockAllocator
-from vllm.v1.kv_cache_interface import AllocationFailure
+from vllm.v1.kv_cache_interface import HostAllocationStatus
 
 pytestmark = pytest.mark.cpu_test
+
+
+@contextmanager
+def _open_ranks(directory, num_blocks, world_size=3):
+    with ExitStack() as stack:
+        ranks = []
+        for rank in range(world_size):
+            pool = SharedHostBlockAllocator(directory, rank, world_size, num_blocks)
+            stack.callback(pool.close)
+            ranks.append(pool)
+        yield ranks
 
 
 def _borrow_from_peer(directory, pipe):
@@ -18,6 +30,7 @@ def _borrow_from_peer(directory, pipe):
         pipe.send(pool.try_acquire(2, 4))
         assert pipe.recv() == "retry"
         ids = pool.try_acquire(2, 4)
+        assert isinstance(ids, list)
         pipe.send(ids)
         pool.rollback_grant(ids)
     finally:
@@ -27,14 +40,16 @@ def _borrow_from_peer(directory, pipe):
 
 def test_idle_rank_returns_noncontiguous_ids_to_waiting_rank(tmp_path):
     owner = SharedHostBlockAllocator(tmp_path, 0, 2, 5)
-    a, b, c, d = owner.try_acquire(1, 4)
+    grant = owner.try_acquire(1, 4)
+    assert isinstance(grant, list)
+    a, b, c, d = grant
     ctx = multiprocessing.get_context("spawn")
     parent, child = ctx.Pipe()
     worker = ctx.Process(target=_borrow_from_peer, args=(tmp_path, child))
     worker.start()
     child.close()
     try:
-        assert parent.poll(30) and parent.recv() is AllocationFailure.DEFERRED
+        assert parent.poll(30) and parent.recv() is HostAllocationStatus.DEFERRED
         assert owner.reclamation_target() == 2
         owner.rollback_grant([a])
         assert owner.reclamation_target() == 1
@@ -90,47 +105,35 @@ def test_first_open_and_acquire_are_process_safe(tmp_path):
 
 
 def test_pressure_persists_until_grant_or_withdrawal(tmp_path):
-    ranks = [SharedHostBlockAllocator(tmp_path, rank, 3, 6) for rank in range(3)]
-    owner, waiting, third = ranks
-    try:
+    with _open_ranks(tmp_path, 6) as (owner, waiting, third):
         occupied = owner.try_acquire(4, 4)
-        assert waiting.try_acquire(2, 5) is AllocationFailure.DEFERRED
+        assert waiting.try_acquire(2, 5) is HostAllocationStatus.DEFERRED
         owner.rollback_grant(occupied[:1])
         # A newer request must leave the older waiter's grant intact.
-        assert third.try_acquire(1, 5) is AllocationFailure.DEFERRED
+        assert third.try_acquire(1, 5) is HostAllocationStatus.DEFERRED
         assert waiting.try_acquire(2, 5) == [occupied[0], 5]
         assert owner.reclamation_target() == 1
         assert waiting.reclamation_target() == 1
         third.clear_demand()
         assert owner.reclamation_target() == waiting.reclamation_target() == 0
-        assert waiting.try_acquire(6, 8) is AllocationFailure.NO_HOST_BLOCKS
+        assert waiting.try_acquire(6, 8) is HostAllocationStatus.INSUFFICIENT
         assert owner.reclamation_target() == 0
-    finally:
-        for pool in ranks:
-            pool.close()
 
 
 def test_later_waiter_can_only_borrow_surplus(tmp_path):
-    ranks = [SharedHostBlockAllocator(tmp_path, rank, 3, 7) for rank in range(3)]
-    donor, first, later = ranks
-    try:
+    with _open_ranks(tmp_path, 7) as (donor, first, later):
         ids = donor.try_acquire(6, 6)
-        assert first.try_acquire(3, 6) is AllocationFailure.DEFERRED
+        assert first.try_acquire(3, 6) is HostAllocationStatus.DEFERRED
         donor.rollback_grant(ids[:5])
         assert later.try_acquire(1, 6) == ids[3:5]
         assert first.try_acquire(3, 6) == ids[:3]
-    finally:
-        for pool in ranks:
-            pool.close()
 
 
-def test_reclaim_claims_cover_the_shortfall_once(tmp_path):
-    ranks = [SharedHostBlockAllocator(tmp_path, rank, 3, 9) for rank in range(3)]
-    first, second, waiting = ranks
-    try:
+def test_pending_returns_cover_the_shortfall_once(tmp_path):
+    with _open_ranks(tmp_path, 9) as (first, second, waiting):
         ids = first.try_acquire(4, 4)
         other = second.try_acquire(4, 4)
-        assert waiting.try_acquire(3, 3) is AllocationFailure.DEFERRED
+        assert waiting.try_acquire(3, 3) is HostAllocationStatus.DEFERRED
         assert first.respond_to_recall(2) == 2
         with pytest.raises(ValueError, match="device fence"):
             first.rollback_grant(ids[:1])
@@ -139,102 +142,77 @@ def test_reclaim_claims_cover_the_shortfall_once(tmp_path):
         assert second.respond_to_recall(4) == 1
         assert first.reclamation_target() == 0
         first.complete_reclamation(ids[:2])
-        assert first.try_acquire(1, 1) is AllocationFailure.DEFERRED
+        assert first.try_acquire(1, 1) is HostAllocationStatus.DEFERRED
         second.complete_reclamation(other[:1])
         assert set(waiting.try_acquire(3, 3)) == {*ids[:2], other[0]}
         assert first.reclamation_target() == 0
-    finally:
-        for rank in ranks:
-            rank.close()
 
 
 def test_negative_replies_are_scoped_to_the_current_demand(tmp_path):
-    ranks = [SharedHostBlockAllocator(tmp_path, rank, 3, 5) for rank in range(3)]
-    first, second, waiting = ranks
-    try:
+    with _open_ranks(tmp_path, 5) as (first, second, waiting):
         first.try_acquire(2, 2)
         second.try_acquire(2, 2)
-        assert waiting.try_acquire(3, 3) is AllocationFailure.DEFERRED
+        assert waiting.try_acquire(3, 3) is HostAllocationStatus.DEFERRED
         assert first.respond_to_recall(0) == 0
         # A retry cannot turn a missing reply into a capacity decision.
-        assert waiting.try_acquire(3, 3) is AllocationFailure.DEFERRED
+        assert waiting.try_acquire(3, 3) is HostAllocationStatus.DEFERRED
         assert second.respond_to_recall(0) == 0
-        assert waiting.try_acquire(3, 3) is AllocationFailure.NO_HOST_BLOCKS
-        assert not first.has_pending_demand()
+        assert waiting.try_acquire(3, 3) is HostAllocationStatus.INSUFFICIENT
+        assert first.reclamation_target() == 0
 
         # The same rank, even with the same demand, needs fresh replies.
-        assert waiting.try_acquire(3, 3) is AllocationFailure.DEFERRED
+        assert waiting.try_acquire(3, 3) is HostAllocationStatus.DEFERRED
         assert second.respond_to_recall(0) == 0
-        assert waiting.try_acquire(3, 3) is AllocationFailure.DEFERRED
+        assert waiting.try_acquire(3, 3) is HostAllocationStatus.DEFERRED
         assert first.respond_to_recall(0) == 0
-        assert waiting.try_acquire(3, 3) is AllocationFailure.NO_HOST_BLOCKS
-    finally:
-        for rank in ranks:
-            rank.close()
+        assert waiting.try_acquire(3, 3) is HostAllocationStatus.INSUFFICIENT
 
 
 def test_resized_demand_requires_new_replies(tmp_path):
-    donor = SharedHostBlockAllocator(tmp_path, 0, 2, 5)
-    waiting = SharedHostBlockAllocator(tmp_path, 1, 2, 5)
-    try:
+    with _open_ranks(tmp_path, 5, world_size=2) as (donor, waiting):
         ids = donor.try_acquire(4, 4)
-        assert waiting.try_acquire(3, 3) is AllocationFailure.DEFERRED
+        assert waiting.try_acquire(3, 3) is HostAllocationStatus.DEFERRED
         assert donor.respond_to_recall(0) == 0
-        assert waiting.try_acquire(1, 1) is AllocationFailure.DEFERRED
+        assert waiting.try_acquire(1, 1) is HostAllocationStatus.DEFERRED
         assert donor.respond_to_recall(1) == 1
         donor.complete_reclamation(ids[:1])
         assert waiting.try_acquire(1, 1) == ids[:1]
-    finally:
-        donor.close()
-        waiting.close()
 
 
 def test_shortfall_yields_to_next_waiter_without_losing_inflight_pages(tmp_path):
-    ranks = [SharedHostBlockAllocator(tmp_path, rank, 3, 5) for rank in range(3)]
-    donor, first, second = ranks
-    try:
+    with _open_ranks(tmp_path, 5) as (donor, first, second):
         ids = donor.try_acquire(4, 4)
-        assert first.try_acquire(3, 3) is AllocationFailure.DEFERRED
-        assert second.try_acquire(1, 1) is AllocationFailure.DEFERRED
+        assert first.try_acquire(3, 3) is HostAllocationStatus.DEFERRED
+        assert second.try_acquire(1, 1) is HostAllocationStatus.DEFERRED
         assert donor.respond_to_recall(1) == 1
-        assert first.try_acquire(3, 3) is AllocationFailure.NO_HOST_BLOCKS
-        assert second.try_acquire(1, 1) is AllocationFailure.DEFERRED
+        assert first.try_acquire(3, 3) is HostAllocationStatus.INSUFFICIENT
+        assert second.try_acquire(1, 1) is HostAllocationStatus.DEFERRED
         donor.complete_reclamation(ids[:1])
         assert second.try_acquire(1, 1) == ids[:1]
-    finally:
-        for rank in ranks:
-            rank.close()
 
 
 def test_cancelled_recall_does_not_acknowledge_the_next_owner(tmp_path):
-    ranks = [SharedHostBlockAllocator(tmp_path, rank, 3, 5) for rank in range(3)]
-    donor, first, second = ranks
-    try:
+    with _open_ranks(tmp_path, 5) as (donor, first, second):
         ids = donor.try_acquire(4, 4)
-        assert first.try_acquire(2, 2) is AllocationFailure.DEFERRED
+        assert first.try_acquire(2, 2) is HostAllocationStatus.DEFERRED
         assert donor.respond_to_recall(1) == 1
         first.clear_demand()
-        assert second.try_acquire(2, 2) is AllocationFailure.DEFERRED
+        assert second.try_acquire(2, 2) is HostAllocationStatus.DEFERRED
         donor.complete_reclamation(ids[:1])
-        assert second.try_acquire(2, 2) is AllocationFailure.DEFERRED
+        assert second.try_acquire(2, 2) is HostAllocationStatus.DEFERRED
         assert donor.respond_to_recall(1) == 1
         donor.complete_reclamation(ids[1:2])
         assert second.try_acquire(2, 2) == ids[:2]
-    finally:
-        for rank in ranks:
-            rank.close()
 
 
 def test_release_validates_all_ids_and_close_preserves_ownership(tmp_path):
-    a = SharedHostBlockAllocator(tmp_path, 0, 2, 4)
-    b = SharedHostBlockAllocator(tmp_path, 1, 2, 4)
-    try:
+    with _open_ranks(tmp_path, 4, world_size=2) as (a, b):
         first, second = a.try_acquire(2, 2)
         (third,) = b.try_acquire(1, 1)
         for invalid in ([first, third], [first, first], [first, 0], [first, 4]):
             with pytest.raises(ValueError):
                 a.rollback_grant(invalid)
-        assert b.try_acquire(1, 1) is AllocationFailure.DEFERRED
+        assert b.try_acquire(1, 1) is HostAllocationStatus.DEFERRED
         a.rollback_grant([first, second])
         with pytest.raises(ValueError):
             a.rollback_grant([first])
@@ -242,14 +220,8 @@ def test_release_validates_all_ids_and_close_preserves_ownership(tmp_path):
         a.close()
         assert set(b.try_acquire(2, 5)) == {first, second}
         b.close()
-        new_handle = SharedHostBlockAllocator(tmp_path, 0, 2, 4)
-        try:
-            assert new_handle.try_acquire(1, 1) is AllocationFailure.NO_HOST_BLOCKS
-        finally:
-            new_handle.close()
-    finally:
-        a.close()
-        b.close()
+        with closing(SharedHostBlockAllocator(tmp_path, 0, 2, 4)) as new_handle:
+            assert new_handle.try_acquire(1, 1) is HostAllocationStatus.INSUFFICIENT
 
 
 def test_pool_dimensions_and_session_scope(tmp_path: Path):
@@ -303,7 +275,7 @@ def test_forked_process_must_open_its_own_handle(tmp_path):
     worker = ctx.Process(target=_use_inherited_handle, args=(pool, tmp_path, result))
     worker.start()
     try:
-        assert result.get(timeout=30) is AllocationFailure.DEFERRED
+        assert result.get(timeout=30) is HostAllocationStatus.DEFERRED
         worker.join(timeout=30)
         assert worker.exitcode == 0
         pool.rollback_grant(ids)

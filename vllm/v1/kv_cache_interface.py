@@ -649,11 +649,11 @@ class KVCacheTensor:
     host_resident: bool = False
 
 
-class AllocationFailure(Enum):
-    """Shared host allocation outcomes that affect scheduling."""
+class HostAllocationStatus(Enum):
+    """Shared host allocation outcomes when no blocks were granted."""
 
-    DEFERRED = auto()
-    NO_HOST_BLOCKS = auto()
+    DEFERRED = auto()  # A pending demand or return may still make progress.
+    INSUFFICIENT = auto()  # The current demand cannot be met.
 
 
 class KVCacheGroupRole(StrEnum):

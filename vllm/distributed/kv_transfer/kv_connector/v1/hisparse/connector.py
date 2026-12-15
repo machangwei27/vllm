@@ -291,13 +291,14 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
 
     def bind_kv_cache_manager(self, kv_cache_manager: KVCacheManager) -> None:
         assert self.connector_scheduler is not None
-        self.connector_scheduler.bind_coordinator(
-            get_hisparse_coordinator(
-                kv_cache_manager,
-                import_step_tokens=self.connector_scheduler.import_step_tokens,
-                num_reprefillable_tokens=self._vllm_config.num_reprefillable_tokens,
-            )
+        coordinator = get_hisparse_coordinator(
+            kv_cache_manager,
+            import_step_tokens=self.connector_scheduler.import_step_tokens,
+            num_reprefillable_tokens=self._vllm_config.num_reprefillable_tokens,
         )
+        if coordinator.shared_host_pool is not None:
+            coordinator.host_block_fence = fence_hisparse_host_blocks
+        self.connector_scheduler.bind_coordinator(coordinator)
 
     @property
     def requires_kv_delivery(self) -> bool:

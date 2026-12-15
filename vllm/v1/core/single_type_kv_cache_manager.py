@@ -740,8 +740,8 @@ class SingleTypeKVCacheManager(ABC):
         # Free blocks in reverse order so that the tail blocks are freed first.
         self.block_pool.free_blocks(reversed(self.pop_blocks_for_free(request_id)))
 
-    def prepare_to_free(self, request: Request) -> None:
-        """Run request-specific work before immediate or deferred release."""
+    def cache_blocks_on_free(self, request: Request) -> None:
+        """Cache blocks that are only retained once the request is freed."""
         return None
 
     @classmethod
@@ -2068,7 +2068,7 @@ class MambaManager(SingleTypeKVCacheManager):
         `reachable_boundaries` are proven reuse points (the replay boundary and
         any cross-request shared-prefix junction, Marconi-style APC); their
         boundary state is always kept so sparse retention does not defeat reuse.
-        Decode states are handled by `prepare_to_free` instead.
+        Decode states are handled by `cache_blocks_on_free` instead.
         """
         if retention_interval is None or alignment_tokens is None:
             # Dense caching or no alignment constraint imposed.
@@ -2134,7 +2134,7 @@ class MambaManager(SingleTypeKVCacheManager):
             )
             if resume_idx is not None:
                 # Hold the latest decode-crossed boundary state until the next
-                # boundary is crossed; `prepare_to_free` caches it.
+                # boundary is crossed; `cache_blocks_on_free` caches it.
                 processed_computed_tokens = resume_idx * self.block_size + 1
         super().remove_skipped_blocks(
             request_id, processed_computed_tokens, num_prompt_tokens
@@ -2551,7 +2551,7 @@ class MambaManager(SingleTypeKVCacheManager):
             return None
         return idx
 
-    def prepare_to_free(self, request: Request) -> None:
+    def cache_blocks_on_free(self, request: Request) -> None:
         """Cache the held latest decode-crossed boundary state, so a follow-up
         turn resumes there."""
         if not self.keep_decode_resume_state:
@@ -2852,8 +2852,8 @@ class HiSparseSourceManager(FullAttentionManager):
         self,
         num_blocks: int,
         host_pool_session: "HiSparseHostPoolSession | None" = None,
-    ) -> None:
-        """Replace the device pool this group was built with by a host one."""
+    ) -> SharedHostBlockPool | None:
+        """Bind the host pool and return its shared allocation interface, if any."""
         device_pool = self.block_pool
         pool_kwargs = dict(
             enable_caching=self.enable_caching
@@ -2867,21 +2867,24 @@ class HiSparseSourceManager(FullAttentionManager):
                 else None
             ),
             medium=MEDIUM_CPU,
-            event_owner=device_pool,
         )
+        shared_pool = None
         if host_pool_session is None:
             host_pool = SharedEventQueueBlockPool(
-                num_gpu_blocks=num_blocks, **pool_kwargs
+                num_gpu_blocks=num_blocks, event_owner=device_pool, **pool_kwargs
             )
         else:
-            host_pool = SharedHostBlockPool(
+            shared_pool = SharedHostBlockPool(
                 num_host_blocks=num_blocks,
                 host_pool_session=host_pool_session,
+                event_owner=device_pool,
                 **pool_kwargs,
             )
+            host_pool = shared_pool
         self.block_pool = host_pool
         self._null_block = host_pool.null_block
-        self.uses_shared_host_allocator = host_pool_session is not None
+        self.uses_shared_host_allocator = shared_pool is not None
+        return shared_pool
 
     def take_pending_cow_copies(self) -> list[tuple[KVCacheBlock, KVCacheBlock]]:
         """Host copies never reach the worker's generic block-copy path."""
@@ -2999,11 +3002,6 @@ class HiSparseSourceManager(FullAttentionManager):
             retention_interval=retention_interval,
             replay_boundaries=replay_boundaries,
         )
-
-    def prepare_to_free(self, request: Request) -> None:
-        if self.uses_shared_host_allocator:
-            assert self.coordinator is not None
-            self.coordinator.cancel_host_demand(request)
 
     def new_step_starts(self) -> None:
         if self.uses_shared_host_allocator:

@@ -45,7 +45,11 @@ from vllm.v1.core.encoder_cache_manager import (
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
-from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
+from vllm.v1.core.sched.interface import (
+    HostBlockReclaimer,
+    PauseState,
+    SchedulerInterface,
+)
 from vllm.v1.core.sched.output import (
     CachedRequestData,
     GrammarOutput,
@@ -68,7 +72,7 @@ from vllm.v1.engine import (
     FinishReason,
 )
 from vllm.v1.kv_cache_interface import (
-    AllocationFailure,
+    HostAllocationStatus,
     KVCacheConfig,
     get_reusable_prefix_length,
     is_mamba_prefill_checkpoint_valid,
@@ -400,9 +404,13 @@ class Scheduler(SchedulerInterface):
 
         if kv_cache_config.hisparse_host_pool_session is not None:
             host = self.kv_cache_manager.host_block_manager
-            if host is None:
-                raise ValueError("Shared host pool requires a bound host block manager")
-            host.should_replace_host_waiter = self._should_replace_host_waiter
+            if not isinstance(host, HostBlockReclaimer):
+                raise ValueError("Shared host pool requires a bound host reclaimer")
+            host.should_replace_host_demand_owner = (
+                self._should_replace_host_demand_owner
+            )
+            self._host_reclaimer = host
+            self.host_block_fence = host.host_block_fence
 
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
         self._pending_encoder_input_ids: dict[str, set[int]] = {}
@@ -903,15 +911,15 @@ class Scheduler(SchedulerInterface):
             # Schedule newly needed KV blocks for the request.
             with record_function_or_nullcontext("schedule: allocate_slots"):
                 while True:
-                    new_blocks = self.kv_cache_manager.allocate_slots(
+                    allocation = self.kv_cache_manager.allocate_slots(
                         request,
                         num_new_tokens,
                         num_lookahead_tokens=self.num_lookahead_tokens,
                     )
 
                     if (
-                        isinstance(new_blocks, KVCacheBlocks)
-                        or new_blocks is AllocationFailure.DEFERRED
+                        isinstance(allocation, KVCacheBlocks)
+                        or allocation is HostAllocationStatus.DEFERRED
                     ):
                         break
 
@@ -977,10 +985,10 @@ class Scheduler(SchedulerInterface):
                         # No more request to preempt. Cannot schedule this request.
                         break
 
-            if new_blocks is AllocationFailure.DEFERRED:
+            if allocation is HostAllocationStatus.DEFERRED:
                 req_index += 1
                 continue
-            if not isinstance(new_blocks, KVCacheBlocks):
+            if not isinstance(allocation, KVCacheBlocks):
                 if (
                     self.policy == SchedulingPolicy.PRIORITY
                     and request.status == RequestStatus.PREEMPTED
@@ -998,7 +1006,7 @@ class Scheduler(SchedulerInterface):
             scheduled_running_reqs.append(request)
             prefill_scheduled |= request.is_prefill_chunk
             request_id = request.request_id
-            req_to_new_blocks[request_id] = new_blocks
+            req_to_new_blocks[request_id] = allocation
             num_scheduled_tokens[request_id] = num_new_tokens
             token_budget -= num_new_tokens
             input_budget -= num_new_tokens + draft_slots
@@ -1498,7 +1506,7 @@ class Scheduler(SchedulerInterface):
                 # Replayed tokens are already counted in the adopted hit; a
                 # chunk that ends inside the replayed range needs no new slots.
                 num_tokens_past_hit = max(num_new_tokens - num_replay_tokens, 0)
-                new_blocks = self.kv_cache_manager.allocate_slots(
+                allocation = self.kv_cache_manager.allocate_slots(
                     request,
                     num_tokens_past_hit,
                     num_new_computed_tokens=num_new_local_computed_tokens,
@@ -1517,9 +1525,9 @@ class Scheduler(SchedulerInterface):
                     has_scheduled_reqs=bool(self.running),
                 )
 
-                if not isinstance(new_blocks, KVCacheBlocks):
+                if not isinstance(allocation, KVCacheBlocks):
                     self._handle_waiting_allocation_failure(
-                        request, request_queue, new_blocks, scheduled_timestamp
+                        request, request_queue, allocation, scheduled_timestamp
                     )
                     break
 
@@ -1837,27 +1845,34 @@ class Scheduler(SchedulerInterface):
             return None
         return new_block_ids_to_zero or None
 
-    def _should_replace_host_waiter(self, request: Request, waiter: Request) -> bool:
+    def _should_replace_host_demand_owner(
+        self, request: Request, owner: Request
+    ) -> bool:
         """Choose the one request that can ask other DP ranks for host pages."""
         running = request.status == RequestStatus.RUNNING
-        if running != (waiter.status == RequestStatus.RUNNING):
+        if running != (owner.status == RequestStatus.RUNNING):
             return running
-        # FCFS keeps the current waiter. Request.__lt__ breaks priority ties
+        if not running:
+            # schedule() drains kv_holding_waiting before new requests.
+            holds_kv = self._holds_kv_blocks(request)
+            if holds_kv != self._holds_kv_blocks(owner):
+                return holds_kv
+        # FCFS keeps the current owner. Request.__lt__ breaks priority ties
         # by arrival time and request ID.
-        return self.policy == SchedulingPolicy.PRIORITY and request < waiter
+        return self.policy == SchedulingPolicy.PRIORITY and request < owner
 
     def _handle_waiting_allocation_failure(
         self,
         request: Request,
         request_queue: RequestQueue,
-        failure: AllocationFailure | None,
+        failure: HostAllocationStatus | None,
         timestamp: float,
     ) -> None:
         if failure is not None:
-            # Ready for compute, so this counts towards capacity pressure.
+            # Count capacity pressure without removing the request from its queue.
             self.deferred_waiting.discard(request)
         if (
-            failure is AllocationFailure.NO_HOST_BLOCKS
+            failure is HostAllocationStatus.INSUFFICIENT
             and self._can_preempt_resumed_session(request)
         ):
             request_queue.pop_request()
@@ -2379,15 +2394,13 @@ class Scheduler(SchedulerInterface):
         return GrammarOutput(structured_output_request_ids, bitmask)
 
     def prepare_host_block_reclamation(self) -> bool:
-        host = self.kv_cache_manager.host_block_manager
-        assert host is not None
-        return host.prepare_host_block_reclamation(idle=not self.has_requests())
+        return self._host_reclaimer.prepare_host_block_reclamation(
+            idle=not self.has_requests()
+        )
 
     def finish_host_block_reclamation(self) -> None:
-        host = self.kv_cache_manager.host_block_manager
-        assert host is not None
         self._publish_kv_events()
-        host.finish_host_block_reclamation()
+        self._host_reclaimer.finish_host_block_reclamation()
 
     def _publish_kv_events(self) -> None:
         """Publish both step events and evictions from idle host recalls."""

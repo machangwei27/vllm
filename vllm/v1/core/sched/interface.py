@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import enum
 from abc import ABC, abstractmethod
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
     from vllm.v1.request import Request, RequestStatus
     from vllm.v1.structured_output import StructuredOutputManager
+    from vllm.v1.worker.worker_base import WorkerBase
 
 
 class PauseState(enum.IntEnum):
@@ -35,9 +36,29 @@ class PauseState(enum.IntEnum):
     PAUSED_ALL = 2
 
 
+HostBlockFence = Callable[["WorkerBase"], None]
+
+
+@runtime_checkable
+class HostBlockReclaimer(Protocol):
+    """Shared pool operations used by the scheduler."""
+
+    host_block_fence: HostBlockFence
+    should_replace_host_demand_owner: Callable[["Request", "Request"], bool] | None
+
+    def prepare_host_block_reclamation(self, *, idle: bool) -> bool: ...
+
+    def finish_host_block_reclamation(self) -> None: ...
+
+
 @runtime_checkable
 class SupportsHostBlockReclamation(Protocol):
     """Schedulers serving a shared host pool must support both phases."""
+
+    @property
+    def host_block_fence(self) -> HostBlockFence:
+        """Worker RPC to drain pending writes before returning host blocks."""
+        ...
 
     def prepare_host_block_reclamation(self) -> bool:
         """Isolate free host pages and return whether a device fence is needed."""

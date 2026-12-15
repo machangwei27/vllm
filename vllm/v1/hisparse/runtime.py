@@ -286,6 +286,12 @@ class HiSparseHostPool:
                 f"node host pool with TP={tp_size}."
             )
         region = self._open_shared_host_region()
+        try:
+            if backend.pin_shared_host_region(region.base_tensor):
+                return [region.base_tensor], region
+        except Exception:
+            region.cleanup()
+            raise
         pinned = _pin_hisparse_host_region(
             region, tensor_sizes, config.hisparse_host_num_blocks
         )

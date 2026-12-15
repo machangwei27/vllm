@@ -164,7 +164,7 @@ class KVCacheCoordinator(ABC):
         apply_admission_cap: bool = False,
         prefill_end: int = 0,
     ) -> int:
-        """Return only the device demand for reservation and scheduling probes."""
+        """Return device demand only. Shared host availability is checked separately."""
         requirements = self.get_block_requirements(
             request_id,
             num_tokens,
@@ -217,10 +217,11 @@ class KVCacheCoordinator(ABC):
                 state, so it is ignored (0).
 
         Returns:
-            Device blocks and shared host blocks needed for this allocation.
+            Device demand and the required free host capacity, including import
+            reservations. The shared pool deducts local free blocks later.
 
         """
-        num_blocks_to_allocate = 0
+        device_blocks = 0
         host_blocks = 0
         if self.retention_interval != 0:
             prefill_end = 0
@@ -228,7 +229,7 @@ class KVCacheCoordinator(ABC):
             if isinstance(manager, CrossAttentionManager):
                 # For cross-attention, we issue a single static allocation
                 # of blocks based on the number of encoder input tokens.
-                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
+                device_blocks += manager.get_num_blocks_to_allocate(
                     request_id,
                     num_encoder_tokens,
                     [],
@@ -243,7 +244,7 @@ class KVCacheCoordinator(ABC):
                         request_id, num_tokens
                     )
                     if reservation is not None:
-                        num_blocks_to_allocate += reservation
+                        device_blocks += reservation
                         continue
                 required = manager.get_num_blocks_to_allocate(
                     request_id,
@@ -258,8 +259,8 @@ class KVCacheCoordinator(ABC):
                 if manager.uses_shared_host_allocator:
                     host_blocks += required
                 else:
-                    num_blocks_to_allocate += required
-        return BlockRequirements(num_blocks_to_allocate, host_blocks)
+                    device_blocks += required
+        return BlockRequirements(device_blocks, host_blocks)
 
     def allocate_new_computed_blocks(
         self,
@@ -406,7 +407,7 @@ class KVCacheCoordinator(ABC):
 
         """
         for manager in self.single_type_managers:
-            manager.prepare_to_free(request)
+            manager.cache_blocks_on_free(request)
             manager.free(request.request_id)
 
     def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:
@@ -425,7 +426,7 @@ class KVCacheCoordinator(ABC):
         """
         blocks: list[KVCacheBlock] = []
         for manager in self.single_type_managers:
-            manager.prepare_to_free(request)
+            manager.cache_blocks_on_free(request)
             blocks.extend(manager.pop_blocks_for_free(request.request_id))
         return blocks
 

@@ -301,7 +301,7 @@ class EngineCore:
                 raise TypeError("Scheduler must support shared host block reclamation")
             self._host_reclaimer = self.scheduler
             self._idle_input_timeout = _HOST_POOL_POLL_INTERVAL_S
-            self.step_fn = self._step_with_host_pressure
+            self.step_fn = self._step_with_host_reclamation
 
     @instrument(span_name="Prepare model")
     def _initialize_kv_caches(self, vllm_config: VllmConfig) -> KVCacheConfig:
@@ -761,27 +761,26 @@ class EngineCore:
             if draft_token_ids is not None:
                 self.scheduler.update_draft_token_ids(draft_token_ids)
 
-    def _finish_host_block_reclamation(self) -> None:
-        from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import (
-            fence_hisparse_host_blocks,
-        )
+    def _has_pending_batches(self) -> bool:
+        return bool(self.batch_queue) or self.deferred_step is not None
 
-        assert not self.batch_queue and self.deferred_step is None
-        self.model_executor.collective_rpc(fence_hisparse_host_blocks)
+    def _finish_host_block_reclamation(self) -> None:
+        assert not self._has_pending_batches()
+        self.model_executor.collective_rpc(self._host_reclaimer.host_block_fence)
         self._host_reclaimer.finish_host_block_reclamation()
 
-    def _step_with_host_pressure(
+    def _step_with_host_reclamation(
         self,
     ) -> tuple[dict[int, EngineCoreOutputs] | None, bool]:
-        drain = self._host_reclaimer.prepare_host_block_reclamation()
-        if drain and not self.batch_queue and self.deferred_step is None:
+        needs_fence = self._host_reclaimer.prepare_host_block_reclamation()
+        if needs_fence and not self._has_pending_batches():
             self._finish_host_block_reclamation()
-            drain = False
+            needs_fence = False
         if self.batch_queue is None:
             return self.step()
         # Returning model_executed=False still drives the matching MoE dummy pass.
-        result = self.step_with_batch_queue(allow_scheduling=not drain)
-        if drain and not self.batch_queue and self.deferred_step is None:
+        result = self.step_with_batch_queue(allow_scheduling=not needs_fence)
+        if needs_fence and not self._has_pending_batches():
             # Finish the recall before idle callbacks can reset the prefix cache.
             self._finish_host_block_reclamation()
         return result
@@ -1904,18 +1903,21 @@ class EngineCoreProc(EngineCore):
                     logger.debug("EngineCore waiting for work.")
                     waited = True
             block = self.process_input_queue_block
+            # Control messages can keep the queue from ever timing out.
+            # Check for recalls before each idle wait, including after a wakeup.
+            poll_host = block and self._idle_input_timeout is not None
+            if poll_host and self._host_reclaimer.prepare_host_block_reclamation():
+                self._finish_host_block_reclamation()
             try:
                 with get_watch_dog().disable():
                     req = self.input_queue.get(
                         block=block, timeout=self._idle_input_timeout
                     )
-                self._handle_client_request(*req)
             except queue.Empty:
-                if block and self._idle_input_timeout is not None:
-                    if self._host_reclaimer.prepare_host_block_reclamation():
-                        self._finish_host_block_reclamation()
+                if poll_host:
                     continue
                 break
+            self._handle_client_request(*req)
             if not block:
                 break
 

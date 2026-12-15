@@ -589,6 +589,37 @@ def test_dp_host_region_rejects_incomplete_backing(tmp_path, orphan):
 
 
 @pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("fails", [False, True])
+def test_dp_host_region_whole_mapping_registration(tmp_path, monkeypatch, fails):
+    device = MagicMock(spec=HiSparseBackend)
+    device.supports_node_host_pool.return_value = True
+    device.pin_shared_host_region.return_value = True
+    monkeypatch.setattr(hisparse_runtime_module, "get_hisparse_backend", lambda: device)
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    host = hisparse_runtime_module.HiSparseHostPool(
+        VllmConfig(device_config=DeviceConfig(device="cpu")),
+        _dp_host_cache_config(tmp_path),
+    )
+    region = host._open_shared_host_region()
+    cleanup = MagicMock(wraps=region.cleanup)
+    monkeypatch.setattr(region, "cleanup", cleanup)
+    monkeypatch.setattr(host, "_open_shared_host_region", lambda: region)
+    if fails:
+        device.pin_shared_host_region.side_effect = RuntimeError("registration failed")
+        with pytest.raises(RuntimeError, match="registration failed"):
+            host.allocate(4096)
+        assert host.backing is host.shared_region is None
+        device.unpin_tensor.assert_not_called()
+    else:
+        host.allocate(4096)
+        assert len(host.pinned) == 1 and host.pinned[0] is host.registered
+        hisparse_runtime_module.release_pinned_state(host.pinned, host.shared_region)
+        device.unpin_tensor.assert_called_once_with(host.registered)
+    device.pin_tensor.assert_not_called()
+    cleanup.assert_called_once_with()
+
+
+@pytest.mark.skip_global_cleanup
 def test_dp_host_region_survives_creating_worker_and_rejects_layout_mismatch(
     tmp_path, monkeypatch
 ):
@@ -613,6 +644,7 @@ def test_dp_host_region_survives_creating_worker_and_rejects_layout_mismatch(
                 worker.join()
     device = MagicMock(spec=HiSparseBackend)
     device.supports_node_host_pool.return_value = True
+    device.pin_shared_host_region.return_value = False
     monkeypatch.setattr(hisparse_runtime_module, "get_hisparse_backend", lambda: device)
     monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
     host = hisparse_runtime_module.HiSparseHostPool(

@@ -507,7 +507,7 @@ def get_hisparse_kv_cache_config(
             f"but the shared host stride is {hisparse_layout.host_block_stride}."
         )
     host_size = host_bytes_per_block * hisparse_layout.host_num_blocks
-    kv_cache_tensors[:0] = _build_hisparse_kv_cache_tensors(
+    host_tensors = _build_hisparse_kv_cache_tensors(
         host_groups,
         hisparse_layout.host_num_blocks,
         host_size,
@@ -515,6 +515,20 @@ def get_hisparse_kv_cache_config(
         host_bytes_per_block,
         host_resident=True,
     )
+    if hisparse_layout.host_pool_session is not None:
+        # Host DMA addresses flat rows. Padding the mapping does not change
+        # the distance between two consecutive blocks of a layer.
+        for tensor in host_tensors:
+            for name in tensor.layers:
+                spec = hisparse_layout.source_group.kv_cache_specs[name]
+                alignment = spec.get_block_stride_alignment()
+                if tensor.block_stride % alignment:
+                    raise ValueError(
+                        f"HiSparse host layer {name} has block stride "
+                        f"{tensor.block_stride} bytes, which must be a multiple "
+                        f"of {alignment} bytes."
+                    )
+    kv_cache_tensors[:0] = host_tensors
     logger.info_once(
         "HiSparse HMA: %.1f GiB host source (%d blocks), %.1f GiB shared "
         "GPU indexer/resident/hot pool (%d blocks).",

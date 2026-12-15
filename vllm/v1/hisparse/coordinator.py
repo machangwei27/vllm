@@ -28,13 +28,14 @@ from vllm.v1.hisparse.types import (
     SparseKVRowMirror,
 )
 from vllm.v1.kv_cache_interface import (
-    AllocationFailure,
+    HostAllocationStatus,
     KVCacheConfig,
 )
 from vllm.v1.request import Request
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.core.sched.interface import HostBlockFence
 
 
 @dataclass(slots=True)
@@ -99,6 +100,9 @@ class HiSparseCoordinator:
     the block table, which stays append-only.
     """
 
+    # Supplied by the connector when it binds the scheduler's shared pool.
+    host_block_fence: "HostBlockFence"
+
     def __init__(
         self,
         kv_cache_config: KVCacheConfig,
@@ -136,11 +140,11 @@ class HiSparseCoordinator:
                 self.host_group_id = group_id
                 self.host_manager = manager
         self.shared_host_pool: SharedHostBlockPool | None = None
-        self.should_replace_host_waiter: Callable[[Request, Request], bool] | None = (
-            None
-        )
-        self._host_waiter: Request | None = None
-        self._host_waiter_seen = False
+        self.should_replace_host_demand_owner: (
+            Callable[[Request, Request], bool] | None
+        ) = None
+        self._host_demand_owner: Request | None = None
+        self._host_demand_refreshed_this_step = False
         self.transition_watermark = 0
         if self.resident_managers:
             assert self.host_manager is not None
@@ -197,11 +201,9 @@ class HiSparseCoordinator:
             num_host_blocks = kv_cache_config.hisparse_host_num_blocks
             if num_host_blocks is None:
                 raise ValueError("HiSparse host group needs host capacity.")
-            self.host_manager.bind_host_pool(
+            self.shared_host_pool = self.host_manager.bind_host_pool(
                 num_host_blocks, kv_cache_config.hisparse_host_pool_session
             )
-            if isinstance(self.host_manager.block_pool, SharedHostBlockPool):
-                self.shared_host_pool = self.host_manager.block_pool
             self.host_manager.coordinator = self
             for manager in (*self.resident_managers, *self.hot_managers):
                 manager.coordinator = self
@@ -272,62 +274,86 @@ class HiSparseCoordinator:
         self.host_manager.block_pool.free_blocks(reversed(blocks))
 
     def new_step_starts(self) -> None:
-        if self._host_waiter is not None:
+        if self._host_demand_owner is not None:
             # Other scheduling gates may have skipped this request for a full step.
-            if not self._host_waiter_seen:
+            if not self._host_demand_refreshed_this_step:
                 self.cancel_host_demand()
-            self._host_waiter_seen = False
+            self._host_demand_refreshed_this_step = False
 
     def cancel_host_demand(self, request: Request | None = None) -> None:
         """Withdraw a request's recall, or any outstanding recall when idle."""
-        # A waiter may have no allocated pages yet. A late cancellation must
+        # An owner may have no allocated pages yet. A late cancellation must
         # not withdraw the ticket of a new request that reused the same ID.
-        waiter = self._host_waiter
-        if waiter is None or (request is not None and waiter is not request):
+        owner = self._host_demand_owner
+        if owner is None or (request is not None and owner is not request):
             return
         assert self.shared_host_pool is not None
         self.shared_host_pool.clear_demand()
-        self._host_waiter = None
-        self._host_waiter_seen = False
+        self._host_demand_owner = None
+        self._host_demand_refreshed_this_step = False
 
-    def reserve_host_blocks(
+    def _ensure_free_host_blocks(
         self, request: Request, required: int
-    ) -> list[int] | AllocationFailure:
+    ) -> list[int] | HostAllocationStatus:
+        """Ensure local capacity, preserving another request's pending demand."""
         pool = self.shared_host_pool
         assert pool is not None
-        waiter = self._host_waiter
-        if waiter is not None and required <= pool.get_num_free_blocks():
+        owner = self._host_demand_owner
+        if owner is not None and required <= pool.get_num_free_blocks():
             # A local hit must not cancel another request's pending recall.
             self.cancel_host_demand(request)
             return []
 
-        if waiter is not None and waiter is not request:
-            replace_waiter = self.should_replace_host_waiter
-            if replace_waiter is None or not replace_waiter(request, waiter):
-                return AllocationFailure.DEFERRED
+        if owner is not None and owner is not request:
+            should_replace = self.should_replace_host_demand_owner
+            if should_replace is None or not should_replace(request, owner):
+                return HostAllocationStatus.DEFERRED
             # A different owner needs fresh replies even for an identical deficit.
             self.cancel_host_demand()
 
-        grant = pool.ensure_free_blocks(required)
-        self._host_waiter_seen = grant is AllocationFailure.DEFERRED
-        self._host_waiter = request if self._host_waiter_seen else None
-        return grant
+        allocation = pool.ensure_free_blocks(required)
+        deferred = allocation is HostAllocationStatus.DEFERRED
+        self._host_demand_owner = request if deferred else None
+        self._host_demand_refreshed_this_step = deferred
+        return allocation
 
-    def rollback_grant(self, grant: list[int]) -> None:
-        assert self.shared_host_pool is not None
-        self.shared_host_pool.rollback_grant(grant)
+    def prepare_allocation(
+        self, request: Request, *, host_blocks: int, reclaim_device_blocks: bool
+    ) -> HostAllocationStatus | None:
+        """Secure host capacity before changing device residency.
+
+        A deferred request rechecks device capacity on its next attempt.
+        No other allocation can intervene within this scheduler step.
+        """
+        pool = self.shared_host_pool
+        grant = None
+        if pool is not None:
+            grant = self._ensure_free_host_blocks(request, host_blocks)
+            if isinstance(grant, HostAllocationStatus):
+                return grant
+
+        if reclaim_device_blocks:
+            try:
+                self._reclaim_device_blocks(request.request_id)
+            except BaseException:
+                # The request has not consumed any of this attempt's new IDs.
+                if grant:
+                    assert pool is not None
+                    pool.rollback_grant(grant)
+                raise
+        return None
 
     def prepare_host_block_reclamation(self, *, idle: bool) -> bool:
         assert self.shared_host_pool is not None
         if idle:
             self.cancel_host_demand()
-        return self.shared_host_pool.retire_free_blocks(
+        return self.shared_host_pool.prepare_reclamation(
             keep_free=self.reserved_import_pages
         )
 
     def finish_host_block_reclamation(self) -> None:
         assert self.shared_host_pool is not None
-        self.shared_host_pool.release_retired_blocks()
+        self.shared_host_pool.finish_reclamation()
 
     def shutdown(self) -> None:
         # Closing the mapping must never publish an unfenced lease.
@@ -577,10 +603,10 @@ class HiSparseCoordinator:
             for block in blocks
         )
 
-    def try_preallocate_hot(
+    def can_reclaim_device_blocks(
         self, request_id: str, shortfall: int, available: int
     ) -> bool:
-        """Fund this allocation only if Hot fits and reclaim covers the shortfall."""
+        """Check whether Hot fits and clean resident pages cover the shortfall."""
         if not self.resident_managers:
             return False
         upfront = 0
@@ -593,12 +619,16 @@ class HiSparseCoordinator:
                 shortfall += missing
         if not upfront or upfront > available:
             return False
-        if self.get_num_reclaimable_blocks(request_id) < shortfall:
-            return False
+        return self.get_num_reclaimable_blocks(request_id) >= shortfall
+
+    def _reclaim_device_blocks(self, request_id: str) -> None:
+        """Preallocate Hot before releasing the request's clean resident pages."""
         for manager in self.hot_managers:
             manager.preallocate(request_id)
-        self.update_residency(request_id)
-        return True
+        assert self._can_read_from_host(request_id)
+        # Leave adoption of cached GPU copies to advance_scheduled(). Pinning
+        # them here could consume blocks counted on by the pending allocation.
+        self._unpin_clean_pages(request_id, self.request_states[request_id])
 
     def update_residency(self, request_id: str) -> None:
         """Per-step residency policy for a scheduled request.
@@ -1228,7 +1258,5 @@ def get_hisparse_coordinator(
     )
     if coordinator.host_manager is None:
         raise ValueError("No HiSparse cache group is configured.")
-    if coordinator.shared_host_pool is not None:
-        kv_cache_manager.host_block_manager = coordinator
-    kv_cache_manager.reclaim_blocks = coordinator.try_preallocate_hot
+    kv_cache_manager.host_block_manager = coordinator
     return coordinator

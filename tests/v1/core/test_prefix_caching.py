@@ -70,9 +70,9 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 from vllm.v1.kv_cache_interface import (
-    AllocationFailure,
     AttentionSpec,
     HiSparsePageSpec,
+    HostAllocationStatus,
     KVCacheConfig,
     KVCacheGroupRole,
     KVCacheLayerConfig,
@@ -320,7 +320,7 @@ def _allocate_scheduled(
     num_new_computed_tokens: int = 0,
     num_external_computed_tokens: int = 0,
     **kwargs,
-) -> KVCacheBlocks | AllocationFailure | None:
+) -> KVCacheBlocks | HostAllocationStatus | None:
     """`allocate_slots` plus the per-step residency work the connector runs."""
     blocks = manager.allocate_slots(
         request,
@@ -708,7 +708,7 @@ def allocate_external_prefix(
         full_sequence_must_fit=True,
     )
     # External imports are supported only with a private host pool.
-    assert not isinstance(blocks, AllocationFailure)
+    assert not isinstance(blocks, HostAllocationStatus)
     return blocks
 
 
@@ -1523,8 +1523,26 @@ def test_hisparse_host_exhaustion_defers_allocation(enable_caching):
         ]
 
 
+@pytest.fixture
+def make_shared_host_manager(tmp_path, request):
+    def make(rank, device_blocks, host_blocks=5, **kwargs):
+        config = replace(
+            make_hisparse_kv_cache_config(device_blocks, host_blocks),
+            hisparse_host_pool_session=HiSparseHostPoolSession(str(tmp_path), rank, 2),
+        )
+        manager = make_kv_cache_manager(
+            config, max_model_len=128, hash_block_size=HISPARSE_BLOCK_SIZE, **kwargs
+        )
+        request.addfinalizer(get_hisparse_coordinator(manager).shutdown)
+        return manager
+
+    return make
+
+
 @pytest.mark.skip_global_cleanup
-def test_hisparse_invalid_group_order_does_not_register_dp_rank(tmp_path):
+def test_hisparse_invalid_group_order_does_not_register_dp_rank(
+    tmp_path, make_shared_host_manager
+):
     config = make_hisparse_kv_cache_config(32, 5)
     session = HiSparseHostPoolSession(str(tmp_path), 0, 2)
     config = replace(config, hisparse_host_pool_session=session)
@@ -1544,121 +1562,211 @@ def test_hisparse_invalid_group_order_does_not_register_dp_rank(tmp_path):
     )
     assert not list(tmp_path.iterdir())
 
-    retry = make_kv_cache_manager(
-        config, max_model_len=128, hash_block_size=HISPARSE_BLOCK_SIZE
-    )
-    coordinator = get_hisparse_coordinator(retry)
-    try:
-        assert coordinator.shared_host_pool is not None
-        assert coordinator.shared_host_pool.ensure_free_blocks(4) == [1, 2, 3, 4]
-        coordinator.shared_host_pool.rollback_grant([1, 2, 3, 4])
-    finally:
-        coordinator.shutdown()
+    retry = make_shared_host_manager(0, 32)
+    pool = get_hisparse_coordinator(retry).shared_host_pool
+    assert pool is not None
+    assert pool.ensure_free_blocks(4) == [1, 2, 3, 4]
+    pool.rollback_grant([1, 2, 3, 4])
 
 
 @pytest.mark.skip_global_cleanup
-def test_hisparse_dp_cold_prefix_releases_only_after_fence(tmp_path):
-    config = make_hisparse_kv_cache_config(32, 5)
-    managers = [
-        make_kv_cache_manager(
-            replace(
-                config,
-                hisparse_host_pool_session=HiSparseHostPoolSession(
-                    str(tmp_path), rank, 2
-                ),
-            ),
-            max_model_len=128,
-            hash_block_size=HISPARSE_BLOCK_SIZE,
-        )
-        for rank in range(2)
-    ]
-    producer, consumer = managers
-    pool, peer_pool = (
-        get_hisparse_coordinator(manager).shared_host_pool for manager in managers
+@pytest.mark.parametrize(
+    ("evictable", "partial", "required"),
+    [(False, False, 1), (True, False, 2), (False, True, 2), (True, True, 3)],
+)
+def test_hisparse_dp_block_requirements_are_read_only(
+    make_shared_host_manager, evictable, partial, required
+):
+    """A hit, its free-list cost and a partial-page copy are distinct costs."""
+    manager = make_shared_host_manager(0, 32)
+    pool = get_hisparse_coordinator(manager).shared_host_pool
+    assert pool is not None
+    assert pool.ensure_free_blocks(1) == [1, 2, 3, 4]
+    hit = pool.get_new_blocks(1)[0]
+    if evictable:
+        pool.free_blocks([hit])
+    before = pool.get_num_free_blocks()
+    args = (
+        "waiting",
+        32,
+        ([hit], [], [], []),
+        0,
+        32,
+        HISPARSE_BLOCK_SIZE - int(partial),
+        32,
     )
+    needs = manager.coordinator.get_block_requirements(*args)
+    assert needs.host_blocks == required
+    assert needs.device_blocks == manager.coordinator.get_num_blocks_to_allocate(*args)
+    assert needs.device_blocks > 0
+    assert pool.get_num_free_blocks() == before
+    assert hit.ref_cnt == int(not evictable)
+
+
+@pytest.mark.skip_global_cleanup
+def test_hisparse_dp_cold_prefix_releases_only_after_fence(make_shared_host_manager):
+    producer = make_shared_host_manager(0, 32, enable_kv_cache_events=True)
+    consumer = make_shared_host_manager(1, 32, enable_kv_cache_events=True)
+    pool = get_hisparse_coordinator(producer).shared_host_pool
+    peer_pool = get_hisparse_coordinator(consumer).shared_host_pool
     assert pool is not None and peer_pool is not None
     tokens = list(range(4 * HISPARSE_BLOCK_SIZE))
     req = make_request("producer", tokens, HISPARSE_BLOCK_SIZE, sha256)
     peer = make_request("peer", tokens, HISPARSE_BLOCK_SIZE, sha256)
-    try:
-        assert isinstance(
-            _allocate_scheduled(producer, req, len(tokens)), KVCacheBlocks
-        )
-        allocated = set(producer.get_block_ids(req.request_id)[0])
-        assert allocated == {1, 2, 3, 4}
-        assert (
-            _allocate_scheduled(consumer, peer, len(tokens))
-            is AllocationFailure.DEFERRED
-        )
-        assert pool.allocator.reclamation_target() == 4
-        consumer.free(peer)
-        assert pool.allocator.reclamation_target() == 0
-        assert (
-            _allocate_scheduled(consumer, peer, len(tokens))
-            is AllocationFailure.DEFERRED
-        )
-        assert not pool.retire_free_blocks()
-        _publish_hisparse_pages(producer)
-        producer.free(req)
-        # A finished prefix is still locally visible until explicitly evicted.
-        assert producer.get_computed_blocks(peer)[1] == 3 * HISPARSE_BLOCK_SIZE
-        assert consumer.get_computed_blocks(peer)[1] == 0
-        assert pool.retire_free_blocks()
-        assert pool.get_num_free_blocks() == 0
-        assert producer.get_computed_blocks(peer)[1] == 0
-        assert (
-            _allocate_scheduled(consumer, peer, len(tokens))
-            is AllocationFailure.DEFERRED
-        )
-        pool.release_retired_blocks()
-        assert pool.get_usage() == 0
-        assert pool.reset_prefix_cache()
-        assert isinstance(
-            _allocate_scheduled(consumer, peer, len(tokens)), KVCacheBlocks
-        )
-        assert set(consumer.get_block_ids(peer.request_id)[0]) == allocated
-    finally:
-        pool.close()
-        peer_pool.close()
+    assert isinstance(_allocate_scheduled(producer, req, len(tokens)), KVCacheBlocks)
+    allocated = set(producer.get_block_ids(req.request_id)[0])
+    assert allocated == {1, 2, 3, 4}
+    assert (
+        _allocate_scheduled(consumer, peer, len(tokens))
+        is HostAllocationStatus.DEFERRED
+    )
+    assert pool.allocator.reclamation_target() == 4
+    consumer.free(peer)
+    assert pool.allocator.reclamation_target() == 0
+    assert (
+        _allocate_scheduled(consumer, peer, len(tokens))
+        is HostAllocationStatus.DEFERRED
+    )
+    assert not pool.prepare_reclamation()
+    _publish_hisparse_pages(producer)
+    producer.free(req)
+    # A finished prefix is still locally visible until explicitly evicted.
+    assert producer.get_computed_blocks(peer)[1] == 3 * HISPARSE_BLOCK_SIZE
+    assert consumer.get_computed_blocks(peer)[1] == 0
+    producer.take_events()
+    assert pool.prepare_reclamation()
+    removed = [
+        event
+        for event in producer.take_events()
+        if isinstance(event, BlockRemoved) and event.medium == MEDIUM_CPU
+    ]
+    assert len(removed) == len(allocated)
+    assert pool.prepare_reclamation()
+    assert not producer.take_events()
+    assert pool.get_num_free_blocks() == 0
+    assert producer.get_computed_blocks(peer)[1] == 0
+    assert (
+        _allocate_scheduled(consumer, peer, len(tokens))
+        is HostAllocationStatus.DEFERRED
+    )
+    pool.finish_reclamation()
+    assert pool.get_usage() == 0
+    assert pool.reset_prefix_cache()
+    assert isinstance(_allocate_scheduled(consumer, peer, len(tokens)), KVCacheBlocks)
+    assert set(consumer.get_block_ids(peer.request_id)[0]) == allocated
 
 
 @pytest.mark.skip_global_cleanup
-@pytest.mark.parametrize("raises", [False, True])
-def test_hisparse_dp_device_admission_failure_returns_unused_grant(tmp_path, raises):
-    base = make_hisparse_kv_cache_config(2, 5)
-    managers = [
-        make_kv_cache_manager(
-            replace(
-                base,
-                hisparse_host_pool_session=HiSparseHostPoolSession(
-                    str(tmp_path), rank, 2
-                ),
-                num_blocks=device_blocks,
-            ),
-            max_model_len=128,
-            hash_block_size=HISPARSE_BLOCK_SIZE,
-        )
-        for rank, device_blocks in enumerate((2, 32))
-    ]
-    first, second = managers
+@pytest.mark.parametrize("device_blocks", [2, 5])
+def test_hisparse_dp_device_shortfall_preserves_peer_prefix(
+    make_shared_host_manager, device_blocks
+):
+    """Neither a missing Hot buffer nor too few clean pages should trigger a recall."""
+    producer = make_shared_host_manager(0, 32, enable_kv_cache_events=True)
+    consumer = make_shared_host_manager(1, device_blocks)
+    pool = get_hisparse_coordinator(producer).shared_host_pool
+    assert pool is not None
     tokens = list(range(4 * HISPARSE_BLOCK_SIZE))
-    req = make_request("request", tokens, HISPARSE_BLOCK_SIZE, sha256)
-    try:
-        if raises:
+    req = make_request("producer", tokens, HISPARSE_BLOCK_SIZE, sha256)
+    peer = make_request("peer", tokens, HISPARSE_BLOCK_SIZE, sha256)
 
-            def fail_reclamation(request_id: str, deficit: int, available: int) -> bool:
-                raise RuntimeError("device reclamation failed")
+    # A device failure must also leave a free shared pool available to peers.
+    assert consumer.allocate_slots(peer, 1, full_sequence_must_fit=True) is None
+    assert isinstance(_allocate_scheduled(producer, req, len(tokens)), KVCacheBlocks)
+    assert set(producer.get_block_ids(req.request_id)[0]) == {1, 2, 3, 4}
+    _publish_hisparse_pages(producer)
+    producer.free(req)
+    producer.take_events()
 
-            first.reclaim_blocks = fail_reclamation
-            with pytest.raises(RuntimeError, match="device reclamation failed"):
-                first.allocate_slots(req, 1, full_sequence_must_fit=True)
-        else:
-            assert first.allocate_slots(req, 1, full_sequence_must_fit=True) is None
-        assert isinstance(_allocate_scheduled(second, req, len(tokens)), KVCacheBlocks)
-        assert set(second.get_block_ids(req.request_id)[0]) == {1, 2, 3, 4}
-    finally:
-        for manager in managers:
-            get_hisparse_coordinator(manager).shutdown()
+    assert consumer.allocate_slots(peer, 1, full_sequence_must_fit=True) is None
+    assert pool.allocator.reclamation_target() == 0
+    assert not pool.prepare_reclamation()
+    assert not producer.take_events()
+    assert producer.get_computed_blocks(peer)[1] == 3 * HISPARSE_BLOCK_SIZE
+
+
+@pytest.mark.skip_global_cleanup
+def test_hisparse_dp_device_shortfall_withdraws_only_owner(make_shared_host_manager):
+    manager = make_shared_host_manager(0, 9)
+    peer = make_shared_host_manager(1, 32)
+    pool = get_hisparse_coordinator(peer).shared_host_pool
+    assert pool is not None
+    assert pool.ensure_free_blocks(4) == [1, 2, 3, 4]
+    tokens = list(range(4 * HISPARSE_BLOCK_SIZE))
+    owner = make_request("same", tokens, HISPARSE_BLOCK_SIZE, sha256)
+    other = make_request("same", tokens, HISPARSE_BLOCK_SIZE, sha256)
+    assert manager.allocate_slots(owner, len(tokens)) is HostAllocationStatus.DEFERRED
+    assert pool.allocator.reclamation_target() == 4
+
+    # A retry has less device headroom. Only the original request may cancel.
+    assert manager.allocate_slots(other, len(tokens), reserved_blocks=1) is None
+    assert pool.allocator.reclamation_target() == 4
+    assert manager.allocate_slots(owner, len(tokens), reserved_blocks=1) is None
+    assert pool.allocator.reclamation_target() == 0
+    assert not pool.prepare_reclamation()
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("fail_reuse", [False, True])
+def test_hisparse_dp_reclaim_after_host_grant(
+    tmp_path, request, make_shared_host_manager, fail_reuse
+):
+    """Wait for Host before allocating Hot or unpinning clean device pages."""
+    from vllm.v1.hisparse.shared_host_pool import SharedHostBlockAllocator
+
+    manager = make_shared_host_manager(0, 17, host_blocks=13, enable_caching=False)
+    coordinator = get_hisparse_coordinator(manager)
+    pool = coordinator.shared_host_pool
+    assert pool is not None
+    peer = SharedHostBlockAllocator(tmp_path, 1, 2, 13)
+    request.addfinalizer(peer.close)
+    held = peer.try_acquire(5, 5)
+    assert isinstance(held, list)
+    local = pool.ensure_free_blocks(7)
+    assert isinstance(local, list)
+    req = make_request(
+        "running", list(range(8 * HISPARSE_BLOCK_SIZE)), HISPARSE_BLOCK_SIZE, sha256
+    )
+    prefix = 6 * HISPARSE_BLOCK_SIZE
+    assert isinstance(_allocate_scheduled(manager, req, prefix), KVCacheBlocks)
+    req.num_computed_tokens = prefix
+    _publish_hisparse_pages(manager)
+    (hot,) = coordinator.hot_managers
+    hot.require_hot(req.request_id)
+    assert pool.get_num_free_blocks() == 1
+
+    # The next chunk needs six device blocks and two Host blocks.
+    chunk = 2 * HISPARSE_BLOCK_SIZE
+    assert manager.allocate_slots(req, chunk) is HostAllocationStatus.DEFERRED
+    assert peer.reclamation_target() == 1
+    assert not hot.has_hot(req.request_id)
+    assert peer.respond_to_recall(0) == 0
+    assert manager.allocate_slots(req, chunk) is HostAllocationStatus.INSUFFICIENT
+    assert not hot.has_hot(req.request_id)
+    assert manager.block_pool.get_num_free_blocks() == 4
+    assert coordinator.get_num_reclaimable_blocks(req.request_id) == 4
+
+    peer.rollback_grant(held)
+    if fail_reuse:
+
+        def fail_on_reuse(block):
+            assert pool.get_num_free_blocks() == 6
+            raise RuntimeError("device reclamation failed")
+
+        device = manager.block_pool
+        device.unpin_blocks(device.get_new_blocks(4), fail_on_reuse)
+        with pytest.raises(RuntimeError, match="device reclamation failed"):
+            manager.allocate_slots(req, chunk)
+        # Roll back the entire fresh batch, preserving the old local page.
+        assert pool.get_num_free_blocks() == 1
+        assert set(peer.try_acquire(5, 5)) == set(held)
+        assert pool.get_new_blocks(1)[0].block_id == local[-1]
+    else:
+        blocks = manager.allocate_slots(req, chunk)
+        assert isinstance(blocks, KVCacheBlocks)
+        assert len(blocks.blocks[hot.kv_cache_group_id]) == 2
+        assert manager.block_pool.get_num_free_blocks() == 2
+        assert pool.get_num_free_blocks() == 4
 
 
 @pytest.mark.parametrize("failed", [False, True])

@@ -185,6 +185,20 @@ def test_hisparse_hma_uses_resolved_gpu_block_size(
     if dp_size > 1:
         assert session is not None
         assert (session.dp_rank, session.dp_size) == (dp_size - 1, dp_size)
+        # Mapping padding can cover the budget while a layer still has an
+        # invalid stride. The first layer is aligned, only the second is not.
+        if head_size == 568:
+            second = replace(host_spec, block_stride_alignment=2048)
+            first = replace(host_spec, head_size=576)
+            mixed = replace(
+                host_group, kv_cache_specs={"first": first, "second": second}
+            )
+            with pytest.raises(ValueError, match="host layer second has block stride"):
+                kv_cache_planning.get_kv_cache_config_from_groups(
+                    config,
+                    [mixed, indexer_group, *auxiliary_groups],
+                    available_memory=2**30,
+                )
         # A backend may require more padding than the shared mapping provides.
         oversized = replace(host_spec, block_stride_alignment=2 * expected_host_stride)
         padded = replace(host_group, kv_cache_specs={host_tensor.layers[0]: oversized})

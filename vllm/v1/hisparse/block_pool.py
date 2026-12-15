@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 from vllm.distributed.kv_events import KVCacheEvent
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
-from vllm.v1.kv_cache_interface import AllocationFailure
+from vllm.v1.kv_cache_interface import HostAllocationStatus
 
 if TYPE_CHECKING:
     from vllm.config.kv_transfer import HiSparseHostPoolSession
@@ -60,7 +60,7 @@ class SharedHostBlockPool(SharedEventQueueBlockPool):
         self.blocks.extend(
             KVCacheBlock(i, pool=self._weak_self) for i in range(1, num_host_blocks)
         )
-        self._retired: list[int] = []
+        self._pending_return_block_ids: list[int] = []
         self.allocator = SharedHostBlockAllocator(
             host_pool_session.directory,
             host_pool_session.dp_rank,
@@ -68,13 +68,13 @@ class SharedHostBlockPool(SharedEventQueueBlockPool):
             num_host_blocks,
         )
 
-    def ensure_free_blocks(self, required: int) -> list[int] | AllocationFailure:
+    def ensure_free_blocks(self, required: int) -> list[int] | HostAllocationStatus:
         """Lease the missing pages and return only the IDs needed for rollback."""
         if required < 0:
             raise ValueError("Host page counts must be non-negative")
         if required >= len(self.blocks):
             self.clear_demand()
-            return AllocationFailure.NO_HOST_BLOCKS
+            return HostAllocationStatus.INSUFFICIENT
         missing = required - self.get_num_free_blocks()
         if missing <= 0:
             return []
@@ -87,20 +87,29 @@ class SharedHostBlockPool(SharedEventQueueBlockPool):
         return grant
 
     def rollback_grant(self, grant: list[int]) -> None:
-        """Roll back fresh pages when the device admission gate refuses the step."""
-        for i in grant:
-            self.free_block_queue.remove(self.blocks[i])
+        """Return an unused grant if device reclamation raises before allocation."""
+        # No allocation can interleave on this scheduler. Check the entire
+        # batch before making any ID visible to a peer or unlinking locally.
+        blocks = [self.blocks[i] for i in grant]
+        if any(
+            block.ref_cnt
+            or block.block_hash is not None
+            or block.prev_free_block is None
+            or block.next_free_block is None
+            for block in blocks
+        ):
+            raise ValueError("Only unused host blocks can be rolled back")
         self.allocator.rollback_grant(grant)
+        for block in blocks:
+            self.free_block_queue.remove(block)
         self.num_gpu_blocks -= len(grant)
 
-    def retire_free_blocks(self, *, keep_free: int = 0) -> bool:
-        """Isolate a single batch until the engine completes its device fence."""
+    def prepare_reclamation(self, *, keep_free: int = 0) -> bool:
+        """Isolate free blocks and report whether a batch still needs a fence."""
         if keep_free < 0:
             raise ValueError("Host page counts must be non-negative")
-        if self._retired:
+        if self._pending_return_block_ids:
             return True
-        if not self.allocator.has_pending_demand():
-            return False
         available = max(0, self.get_num_free_blocks() - keep_free)
         count = self.allocator.respond_to_recall(available)
         if not count:
@@ -112,16 +121,16 @@ class SharedHostBlockPool(SharedEventQueueBlockPool):
             assert block.ref_cnt == 0 and not block.is_null
             if self.metrics_collector is not None or block.block_hash is not None:
                 self._maybe_evict_cached_block(block)
-        self._retired = [block.block_id for block in blocks]
+        self._pending_return_block_ids = [block.block_id for block in blocks]
         return True
 
-    def release_retired_blocks(self) -> None:
+    def finish_reclamation(self) -> None:
         """Publish the isolated batch to peers after the device fence succeeds."""
-        if not self._retired:
-            raise RuntimeError("No retired host blocks to release")
-        self.allocator.complete_reclamation(self._retired)
-        self.num_gpu_blocks -= len(self._retired)
-        self._retired = []
+        if not self._pending_return_block_ids:
+            raise RuntimeError("No host blocks pending return")
+        self.allocator.complete_reclamation(self._pending_return_block_ids)
+        self.num_gpu_blocks -= len(self._pending_return_block_ids)
+        self._pending_return_block_ids = []
 
     def clear_demand(self) -> None:
         self.allocator.clear_demand()

@@ -31,6 +31,10 @@ class HiSparseBackend:
         """Whether the backend can map node-shared pages for this TP group."""
         return False
 
+    def pin_shared_host_region(self, tensor: torch.Tensor) -> bool:
+        """Register a whole shared mapping, or return False for chunked pinning."""
+        return False
+
     def unpin_tensor(self, tensor: torch.Tensor) -> None:
         raise NotImplementedError
 

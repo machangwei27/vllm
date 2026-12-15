@@ -77,19 +77,30 @@ The connector reports host cache usage per replica. For example, a replica
 using 8 of its 16 leased pages reports 50% usage, regardless of node capacity.
 Pages isolated for return count as in use until the device fence succeeds.
 
-The scheduler checks both the full-sequence and step requirements before
-requesting a lease for the larger host deficit. If device admission then fails,
-it returns the unused grant. A replica advertises one pending request at a
-time. Its scheduler gives running requests precedence over waiting requests.
-Within each group, FCFS keeps the current applicant and priority scheduling
-uses the normal request ordering, breaking ties by arrival time and request
-ID. A replacement needs fresh replies even if the block count is unchanged.
+The scheduler checks both the full-sequence and step requirements. If
+device capacity falls short, HiSparse first checks that the Hot buffers fit
+and that releasing clean resident pages can cover the deficit. A failed
+check withdraws this request's outstanding host demand. A request waiting
+for host blocks leaves Hot and resident pages unchanged and repeats the
+check on retry. Once the larger host requirement is covered, HiSparse can
+allocate Hot and release resident pages in the same allocation attempt.
+If device reclamation raises, the scheduler returns only the unused host
+blocks acquired in this attempt.
+
+A replica advertises one pending request at a time. The scheduler serves
+running requests first, then waiting requests that already hold KV blocks,
+then new requests. Within each group, FCFS keeps the current applicant
+and priority scheduling uses the normal request ordering, breaking ties
+by arrival time and request ID. A replacement needs fresh replies even if
+the block count is unchanged.
 The allocator protects older outstanding requests across replicas and lets
 newer requests use the surplus.
 
 Replicas with leased pages reply to the oldest pending request. A replica
 with no free pages also replies. Busy engines check for requests on each
-step. Idle engines periodically wake up to do the same. A donor removes
+step. Idle engines check before blocking for input, including after control
+messages, and periodically wake up when there is no input. The poll interval
+does not determine whether an allocation has failed. A donor removes
 the pages it can spare from its local prefix cache, drains in-flight work
 and submits pending draft writes before synchronizing every worker device.
 If a worker fails to synchronize, the isolated IDs stay with the donor.
