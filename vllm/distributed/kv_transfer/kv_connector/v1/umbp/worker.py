@@ -73,7 +73,15 @@ class UMBPStoreConnectorWorker:
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
         if self.layout is not None and self.layout.regions:
-            self.layout.register_kv_caches(kv_caches)
+            # Ascend materializes ordinary attention caches as ``(K, V)``
+            # tuples. The backend runtime receives the original mapping and
+            # owns the tuple-aware transfer layout. The generic planner only
+            # needs one tensor per layer to validate the page stride.
+            layout_caches = {
+                layer_name: cache[0] if isinstance(cache, (tuple, list)) else cache
+                for layer_name, cache in kv_caches.items()
+            }
+            self.layout.register_kv_caches(layout_caches)
         self.runtime.register_buffers(kv_caches)
 
     def _materialize_plans(
@@ -140,6 +148,7 @@ class UMBPStoreConnectorWorker:
                 localized = [self._localize_plan(plan) for plan in plans]
             job = load_blocks(localized)
             if job is not None:
+                logger.debug("UMBP load submitted request=%s plans=%d", request_id, len(plans))
                 self._stats.record("load", submitted=len(plans))
                 self._load_jobs[request_id] = {None: job}
                 return
@@ -275,6 +284,7 @@ class UMBPStoreConnectorWorker:
                 localized = [self._localize_plan(plan) for plan in plans]
             job = store_blocks(localized)
             if job is not None:
+                logger.debug("UMBP store submitted request=%s plans=%d", request_id, len(plans))
                 self._stats.record("store", submitted=len(plans))
                 self._store_jobs[request_id] = job
                 return
