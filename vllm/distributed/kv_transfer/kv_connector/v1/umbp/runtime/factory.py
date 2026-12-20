@@ -21,16 +21,22 @@ class UMBPRuntimeConfig:
     options: dict[str, Any]
     rank_count: int = 1
     dp_index: int = 0
+    vllm_config: VllmConfig | None = None
+    kv_cache_config: Any | None = None
 
     @classmethod
-    def from_vllm(cls, vllm_config: VllmConfig) -> UMBPRuntimeConfig:
+    def from_vllm(
+        cls, vllm_config: VllmConfig, kv_cache_config: Any | None = None
+    ) -> UMBPRuntimeConfig:
         transfer_config = vllm_config.kv_transfer_config
         if transfer_config is None:
             raise ValueError("UMBP requires kv_transfer_config")
         options = dict(transfer_config.kv_connector_extra_config)
         mode = options.get("mode", "embedded")
-        if mode not in {"embedded", "standalone"}:
-            raise ValueError(f"unknown UMBP mode: {mode!r}")
+        if not isinstance(mode, str) or not mode:
+            raise ValueError("UMBP mode must be a non-empty string")
+        if mode not in UMBPRuntimeFactory._builders:
+            raise ValueError(f"unknown UMBP runtime mode: {mode!r}")
         namespace = options.get("key_namespace", "auto")
         if namespace != "auto" and (not isinstance(namespace, str) or not namespace):
             raise ValueError("key_namespace must be a non-empty string or 'auto'")
@@ -40,6 +46,8 @@ class UMBPRuntimeConfig:
             dp_index=int(
                 getattr(vllm_config.parallel_config, "data_parallel_index", 0) or 0
             ),
+            vllm_config=vllm_config,
+            kv_cache_config=kv_cache_config,
         )
 
     def resolve_for_rank_count(self, rank_count: int) -> UMBPRuntimeConfig:
@@ -59,8 +67,8 @@ class UMBPRuntimeFactory:
 
     @classmethod
     def register(cls, mode: str, builder: RuntimeBuilder) -> None:
-        if mode not in {"embedded", "standalone"}:
-            raise ValueError(f"unknown UMBP mode: {mode!r}")
+        if not isinstance(mode, str) or not mode:
+            raise ValueError("UMBP runtime mode must be a non-empty string")
         if mode in cls._builders:
             raise ValueError(f"UMBP runtime mode {mode!r} is already registered")
         cls._builders[mode] = builder
