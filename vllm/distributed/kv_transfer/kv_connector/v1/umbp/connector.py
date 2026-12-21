@@ -136,7 +136,7 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
         super().__init__(vllm_config, role, kv_cache_config)
         topology = RankTopology.from_vllm_config(vllm_config)
         runtime_config = UMBPRuntimeConfig.from_vllm(
-            vllm_config, kv_cache_config
+            vllm_config
         ).resolve_for_rank_count(topology.rank_count)
         if topology.pp_size > 1:
             raise NotImplementedError(
